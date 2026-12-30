@@ -39,6 +39,7 @@
 #include <fstream>
 #include <sys/sysinfo.h>
 #include <cstdlib>
+#include <vector>
 
 using namespace nixlTime;
 
@@ -46,6 +47,7 @@ using namespace nixlTime;
 #define DEFAULT_NUM_TRANSFERS 250
 #define DEFAULT_TRANSFER_SIZE (10 * 1024 * 1024) // 10MB
 #define DEFAULT_ITERATIONS 1 // Default number of iterations
+#define DEFAULT_NUM_BATCHES 1
 #define TEST_PHRASE "NIXL Storage Test Pattern 2025."
 #define TEST_PHRASE_LEN (sizeof(TEST_PHRASE) - 1) // -1 to exclude null
 
@@ -185,42 +187,50 @@ parse_size(const char *size_str) {
 
 void
 print_usage(const char *program_name) {
-    std::cerr << "Usage: " << program_name << " [options]\n"
-              << "Options:\n"
+    std::cerr
+        << "Usage: " << program_name << " [options]\n"
+        << "Options:\n"
 #ifdef HAVE_CUDA
-              << "  -d, --dram                  Use DRAM for memory operations\n"
-              << "  -v, --vram                  Use VRAM for memory operations (default)\n"
+        << "  -d, --dram                  Use DRAM for memory operations\n"
+        << "  -v, --vram                  Use VRAM for memory operations (default)\n"
 #else
-              << "  -d, --dram                  Use DRAM for memory operations (default)\n"
+        << "  -d, --dram                  Use DRAM for memory operations (default)\n"
 #endif
-              << "  -n, --num-transfers N       Number of transfers to perform (default: "
-              << DEFAULT_NUM_TRANSFERS << ")\n"
-              << "  -s, --size SIZE             Size of each transfer (default: "
-              << DEFAULT_TRANSFER_SIZE << " bytes)\n"
-              << "                              Can use K, M, or G suffix (e.g., 1K, 2M, 3G)\n"
-              << "  -r, --no-read               Skip read test\n"
-              << "  -w, --no-write              Skip write test\n"
-              << "  -t, --iterations N          Number of iterations for each transfer (default: "
-              << DEFAULT_ITERATIONS << ")\n"
-              << "\n  INFINIA Backend Parameters:\n"
-              << "  -T, --sthreads N            Number of RED FS service threads (default: 8, "
-                 "range: 1-64)\n"
-              << "  -B, --num-buffers N         Pre-allocated buffers for async ops (default: 512, "
-                 "range: 1-4096)\n"
-              << "  -R, --num-ring-entries N    Depth of async I/O ring buffer (default: 512, "
-                 "range: 1-4096)\n"
-              << "  -C, --coremask MASK         CPU affinity: hex (\"0x0F\") or list (\"0-3,8\") "
-                 "(default: \"0x2\")\n"
-              << "  -M, --max-retries N         Max retry attempts for operations (default: 3, "
-                 "range: 0-100)\n"
-              << "  -F, --nixl-config FILE       Path to NIXL config file (TOML) passed via "
-                 "NIXL_CONFIG_FILE\n"
-              << "\n  Other:\n"
-              << "  -S, --seed N                Random seed for reproducibility (default: 0, use "
-                 "-1 to skip validation).\n"
-              << "  -h, --help                  Show this help message\n"
-              << "\nExample:\n"
-              << "  " << program_name << " -d -n 100 -s 2M -t 5 -T 16 -B 1024 -R 1024\n";
+        << "  -n, --num-transfers N       Number of transfers to perform (default: "
+        << DEFAULT_NUM_TRANSFERS << ")\n"
+        << "  -b, --num-batches N         Number of concurrent BatchTask objects (default: "
+        << DEFAULT_NUM_BATCHES << ", max: num-transfers)\n"
+        << "  -s, --size SIZE             Size of each transfer (default: " << DEFAULT_TRANSFER_SIZE
+        << " bytes)\n"
+        << "                              Can use K, M, or G suffix (e.g., 1K, 2M, 3G)\n"
+        << "  -r, --no-read               Skip read test\n"
+        << "  -w, --no-write              Skip write test\n"
+        << "  -t, --iterations N          Number of iterations for each transfer (default: "
+        << DEFAULT_ITERATIONS << ")\n"
+        << "\n  INFINIA Backend Parameters:\n"
+        << "  -T, --sthreads N            Number of RED FS service threads (default: 8, "
+           "range: 1-64)\n"
+        << "  -B, --num-buffers N         Pre-allocated buffers for async ops (default: 512, "
+           "range: 1-4096)\n"
+        << "  -R, --num-ring-entries N    Depth of async I/O ring buffer (default: 512, "
+           "range: 1-4096)\n"
+        << "  -C, --coremask MASK         CPU affinity: hex (\"0x0F\") or list (\"0-3,8\") "
+           "(default: \"0x2\")\n"
+        << "  -M, --max-retries N         Max retry attempts for operations (default: 3, "
+           "range: 0-100)\n"
+#ifdef HAVE_RED_ASYNC_2_6
+        << "  -E, --batch-execution-mode MODE  Backend BatchTask mode: per_operation or "
+           "cache_batch\n"
+        << "      --request-batch-execution-mode MODE  Override mode for each transfer request\n"
+#endif
+        << "  -F, --nixl-config FILE       Path to NIXL config file (TOML) passed via "
+           "NIXL_CONFIG_FILE\n"
+        << "\n  Other:\n"
+        << "  -S, --seed N                Random seed for reproducibility (default: 0, use "
+           "-1 to skip validation).\n"
+        << "  -h, --help                  Show this help message\n"
+        << "\nExample:\n"
+        << "  " << program_name << " -d -n 100 -b 8 -s 2M -t 5 -T 16 -B 1024 -R 1024\n";
 }
 
 void
@@ -396,6 +406,63 @@ format_throughput(size_t bytes, nixlTime::us_t duration_us) {
     return ss.str();
 }
 
+enum class concurrentXferStage_t { COMPLETE, POST, WAIT };
+
+struct concurrentXferResult {
+    nixl_status_t status;
+    concurrentXferStage_t stage;
+    size_t request_index;
+};
+
+concurrentXferResult
+post_and_wait_all(nixlAgent &agent, const std::vector<nixlXferReqH *> &requests) {
+    std::vector<nixl_status_t> statuses(requests.size(), NIXL_ERR_NOT_POSTED);
+    size_t completed = 0;
+
+    // Start every BatchTask before polling any of them.
+    for (size_t i = 0; i < requests.size(); ++i) {
+        statuses[i] = agent.postXferReq(requests[i]);
+        if (statuses[i] != NIXL_SUCCESS && statuses[i] != NIXL_IN_PROG) {
+            return {statuses[i], concurrentXferStage_t::POST, i};
+        }
+        if (statuses[i] == NIXL_SUCCESS) {
+            ++completed;
+        }
+    }
+
+    // One caller thread polls all in-flight BatchTasks until all are complete.
+    while (completed < requests.size()) {
+        for (size_t i = 0; i < requests.size(); ++i) {
+            if (statuses[i] != NIXL_IN_PROG) {
+                continue;
+            }
+
+            statuses[i] = agent.getXferStatus(requests[i]);
+            if (statuses[i] != NIXL_SUCCESS && statuses[i] != NIXL_IN_PROG) {
+                return {statuses[i], concurrentXferStage_t::WAIT, i};
+            }
+            if (statuses[i] == NIXL_SUCCESS) {
+                ++completed;
+            }
+        }
+    }
+
+    return {NIXL_SUCCESS, concurrentXferStage_t::COMPLETE, requests.size()};
+}
+
+void
+release_requests(nixlAgent &agent, std::vector<nixlXferReqH *> &requests) {
+    // Safe after a partial post/wait failure: releaseXferReq() checks active
+    // requests and invokes the backend release path. The Infinia request
+    // destructor waits for any running BatchTask before freeing its resources.
+    for (auto *request : requests) {
+        if (request != nullptr) {
+            agent.releaseXferReq(request);
+        }
+    }
+    requests.clear();
+}
+
 int
 main(int argc, char *argv[]) {
     nixl_status_t ret = NIXL_SUCCESS;
@@ -405,7 +472,6 @@ main(int argc, char *argv[]) {
     void **dram_addr = NULL;
     char **test_keys = NULL;
     std::string role;
-    int status = 0;
     int i;
     bool use_dram = false;
     bool use_vram = false;
@@ -414,6 +480,7 @@ main(int argc, char *argv[]) {
     std::string nixl_config_file;
     size_t transfer_size = DEFAULT_TRANSFER_SIZE;
     int num_transfers = DEFAULT_NUM_TRANSFERS;
+    int num_batches = DEFAULT_NUM_BATCHES;
     bool skip_read = false;
     bool skip_write = false;
     unsigned int sthreads = 8;
@@ -421,7 +488,15 @@ main(int argc, char *argv[]) {
     unsigned int num_ring_entries = 512;
     std::string coremask = "0x2";
     unsigned int max_retries = 3;
-    nixl_b_params_t params;
+    bool sthreads_set = false;
+    bool num_buffers_set = false;
+    bool num_ring_entries_set = false;
+    bool coremask_set = false;
+    bool max_retries_set = false;
+#ifdef HAVE_RED_ASYNC_2_6
+    std::string batch_execution_mode;
+    std::string request_batch_execution_mode;
+#endif
     nixlTime::us_t total_time(0);
     nixlTime::us_t alloc_duration(0);
     nixlTime::us_t write_duration_total(0);
@@ -437,34 +512,48 @@ main(int argc, char *argv[]) {
     // -1: arg error, -2: creatBackend, -3: initialize, -4: registerMem
     // -5: createXferReq, -6: postXferReq, -7: getXferStatus, -15: validate
     int rc = 0;
-    nixlXferReqH *write_req = nullptr;
-    nixlXferReqH *read_req = nullptr;
+    std::vector<nixlXferReqH *> write_reqs;
+    std::vector<nixlXferReqH *> read_reqs;
 
     // Parse command line options
-    static struct option long_options[] = {{"dram", no_argument, 0, 'd'},
-                                           {"vram", no_argument, 0, 'v'},
-                                           {"num-transfers", required_argument, 0, 'n'},
-                                           {"size", required_argument, 0, 's'},
-                                           {"no-read", no_argument, 0, 'r'},
-                                           {"no-write", no_argument, 0, 'w'},
-                                           {"sthreads", required_argument, 0, 'T'},
-                                           {"num-buffers", required_argument, 0, 'B'},
-                                           {"num-ring-entries", required_argument, 0, 'R'},
-                                           {"coremask", required_argument, 0, 'C'},
-                                           {"max-retries", required_argument, 0, 'M'},
-                                           {"iterations", required_argument, 0, 't'},
-                                           {"direct", no_argument, 0, 'D'},
-                                           {"nixl-config", required_argument, 0, 'F'},
-                                           {"seed", required_argument, 0, 'S'},
-                                           {"help", no_argument, 0, 'h'},
-                                           {0, 0, 0, 0}};
+    static struct option long_options[] = {
+        {"dram", no_argument, 0, 'd'},
+        {"vram", no_argument, 0, 'v'},
+        {"num-transfers", required_argument, 0, 'n'},
+        {"num-batches", required_argument, 0, 'b'},
+        {"size", required_argument, 0, 's'},
+        {"no-read", no_argument, 0, 'r'},
+        {"no-write", no_argument, 0, 'w'},
+        {"sthreads", required_argument, 0, 'T'},
+        {"num-buffers", required_argument, 0, 'B'},
+        {"num-ring-entries", required_argument, 0, 'R'},
+        {"coremask", required_argument, 0, 'C'},
+        {"max-retries", required_argument, 0, 'M'},
+#ifdef HAVE_RED_ASYNC_2_6
+        {"batch-execution-mode", required_argument, 0, 'E'},
+        {"request-batch-execution-mode", required_argument, 0, 'Q'},
+#endif
+        {"iterations", required_argument, 0, 't'},
+        {"direct", no_argument, 0, 'D'},
+        {"nixl-config", required_argument, 0, 'F'},
+        {"seed", required_argument, 0, 'S'},
+        {"help", no_argument, 0, 'h'},
+        {0, 0, 0, 0}};
 
 #ifdef HAVE_CUDA
-    while ((opt = getopt_long(argc, argv, "dvn:s:rwT:B:R:C:M:t:DF:S:h", long_options, NULL)) !=
-           -1) {
+#ifdef HAVE_RED_ASYNC_2_6
+    const char *optstring = "dvn:b:s:rwT:B:R:C:M:E:Q:t:DF:S:h";
 #else
-    while ((opt = getopt_long(argc, argv, "dn:s:rwT:B:R:C:M:t:DF:S:h", long_options, NULL)) != -1) {
+    const char *optstring = "dvn:b:s:rwT:B:R:C:M:t:DF:S:h";
 #endif
+#else
+#ifdef HAVE_RED_ASYNC_2_6
+    const char *optstring = "dn:b:s:rwT:B:R:C:M:E:Q:t:DF:S:h";
+#else
+    const char *optstring = "dn:b:s:rwT:B:R:C:M:t:DF:S:h";
+#endif
+#endif
+    while ((opt = getopt_long(argc, argv, optstring, long_options, NULL)) != -1) {
         switch (opt) {
         case 'd':
             use_dram = true;
@@ -478,6 +567,13 @@ main(int argc, char *argv[]) {
             num_transfers = atoi(optarg);
             if (num_transfers <= 0) {
                 std::cerr << "Error: Number of transfers must be positive\n";
+                return -1;
+            }
+            break;
+        case 'b':
+            num_batches = atoi(optarg);
+            if (num_batches <= 0) {
+                std::cerr << "Error: Number of batches must be positive\n";
                 return -1;
             }
             break;
@@ -505,7 +601,7 @@ main(int argc, char *argv[]) {
                 std::cerr << "Error: Service threads must be between 1 and 64\n";
                 return -1;
             }
-            params["sthreads"] = std::to_string(sthreads);
+            sthreads_set = true;
             break;
         case 'B':
             num_buffers = atoi(optarg);
@@ -513,7 +609,7 @@ main(int argc, char *argv[]) {
                 std::cerr << "Error: Number of buffers must be between 1 and 4096\n";
                 return -1;
             }
-            params["num_buffers"] = std::to_string(num_buffers);
+            num_buffers_set = true;
             break;
         case 'R':
             num_ring_entries = atoi(optarg);
@@ -521,11 +617,11 @@ main(int argc, char *argv[]) {
                 std::cerr << "Error: Number of ring entries must be between 1 and 4096\n";
                 return -1;
             }
-            params["num_ring_entries"] = std::to_string(num_ring_entries);
+            num_ring_entries_set = true;
             break;
         case 'C':
             coremask = optarg;
-            params["coremasks"] = coremask;
+            coremask_set = true;
             break;
         case 'M':
             max_retries = atoi(optarg);
@@ -533,8 +629,16 @@ main(int argc, char *argv[]) {
                 std::cerr << "Error: Max retries must be between 0 and 100\n";
                 return -1;
             }
-            params["max_retries"] = std::to_string(max_retries);
+            max_retries_set = true;
             break;
+#ifdef HAVE_RED_ASYNC_2_6
+        case 'E':
+            batch_execution_mode = optarg;
+            break;
+        case 'Q':
+            request_batch_execution_mode = optarg;
+            break;
+#endif
         case 'F':
             nixl_config_file = optarg;
             break;
@@ -554,6 +658,9 @@ main(int argc, char *argv[]) {
         case 'h':
             print_usage(argv[0]);
             return 0;
+        case '?':
+            print_usage(argv[0]);
+            return -1;
         }
     }
 
@@ -565,6 +672,14 @@ main(int argc, char *argv[]) {
         std::cerr << "Error: Cannot skip both read and write tests\n";
         return -1;
     }
+
+    if (num_batches > num_transfers) {
+        std::cerr << "Error: Number of batches cannot exceed number of transfers\n";
+        return -1;
+    }
+
+    write_reqs.reserve(num_batches);
+    read_reqs.reserve(num_batches);
 
     if (skip_write && !skip_read) {
         std::cerr << "Error: Read-only mode (--no-write) requires pre-existing objects\n";
@@ -605,15 +720,24 @@ main(int argc, char *argv[]) {
 
     // Initialize NIXL components
     nixlAgentConfig cfg(true);
+    nixl_b_params_t params;
     nixlBlobDesc *vram_buf = use_vram ? new nixlBlobDesc[num_transfers] : NULL;
     nixlBlobDesc *dram_buf = use_dram ? new nixlBlobDesc[num_transfers] : NULL;
     nixlBlobDesc *ftrans = new nixlBlobDesc[num_transfers];
     // TODO: rename infinia to something?
-    nixlBackendH *infinia;
+    nixlBackendH *infinia = nullptr;
     nixl_reg_dlist_t vram_for_infinia(VRAM_SEG);
     nixl_reg_dlist_t dram_for_infinia(DRAM_SEG);
     nixl_reg_dlist_t obj_for_infinia(OBJ_SEG);
     std::string name;
+    nixl_opt_args_t transfer_params;
+    const nixl_opt_args_t *transfer_params_ptr = nullptr;
+#ifdef HAVE_RED_ASYNC_2_6
+    if (!request_batch_execution_mode.empty()) {
+        transfer_params.customParam = request_batch_execution_mode;
+        transfer_params_ptr = &transfer_params;
+    }
+#endif
 
     std::cout << "\n============================================================" << std::endl;
     std::cout << "               NIXL STORAGE TEST STARTING (INFINIA PLUGIN)                   "
@@ -622,6 +746,12 @@ main(int argc, char *argv[]) {
     std::cout << "Configuration:" << std::endl;
     std::cout << "- Mode: " << (use_dram ? "DRAM" : "VRAM") << std::endl;
     std::cout << "- Number of transfers: " << num_transfers << std::endl;
+    std::cout << "- Concurrent BatchTasks: " << num_batches << std::endl;
+    std::cout << "- Operations per BatchTask: " << num_transfers / num_batches;
+    if (num_transfers % num_batches != 0) {
+        std::cout << "-" << (num_transfers / num_batches + 1);
+    }
+    std::cout << std::endl;
     std::cout << "- Transfer size: " << transfer_size << " bytes" << std::endl;
     std::cout << "- Total data: " << format_data_size(transfer_size * num_transfers) << std::endl;
     std::cout << "- Number of iterations: " << iterations << std::endl;
@@ -635,17 +765,30 @@ main(int argc, char *argv[]) {
     }
     std::cout << std::endl;
     std::cout << "\nINFINIA Backend Configuration:" << std::endl;
-    std::cout << "- NIXL config file: "
-              << (nixl_config_file.empty() ? "(not set)" : nixl_config_file) << std::endl;
-    for (const auto &[label, key] : {std::pair{"Service threads", "sthreads"},
-                                     std::pair{"Async buffers", "num_buffers"},
-                                     std::pair{"Ring entries", "num_ring_entries"},
-                                     std::pair{"Core mask", "coremasks"},
-                                     std::pair{"Max retries", "max_retries"}}) {
-        auto it = params.find(key);
-        std::cout << "- " << label << ": "
-                  << (it != params.end() ? it->second : "(NIXL config or default)") << std::endl;
+    std::cout << "- Service threads: "
+              << (sthreads_set ? std::to_string(sthreads) : "(NIXL config or default)")
+              << std::endl;
+    std::cout << "- Async buffers: "
+              << (num_buffers_set ? std::to_string(num_buffers) : "(NIXL config or default)")
+              << std::endl;
+    std::cout << "- Ring entries: "
+              << (num_ring_entries_set ? std::to_string(num_ring_entries) :
+                                         "(NIXL config or default)")
+              << std::endl;
+    std::cout << "- Core mask: " << (coremask_set ? coremask : "(NIXL config or default)")
+              << std::endl;
+    std::cout << "- Max retries: "
+              << (max_retries_set ? std::to_string(max_retries) : "(NIXL config or default)")
+              << std::endl;
+    std::cout << "- Batch size: (NIXL config or default)" << std::endl;
+#ifdef HAVE_RED_ASYNC_2_6
+    std::cout << "- Batch execution mode: "
+              << (batch_execution_mode.empty() ? "from config/default" : batch_execution_mode)
+              << std::endl;
+    if (!request_batch_execution_mode.empty()) {
+        std::cout << "- Request mode override: " << request_batch_execution_mode << std::endl;
     }
+#endif
     std::cout << "============================================================\n" << std::endl;
 
     // Check memory requirements before starting
@@ -668,7 +811,28 @@ main(int argc, char *argv[]) {
 
     nixlAgent agent("INFINIA_Tester", cfg);
 
-    // Only parameters given on the command line are passed; the rest come from the NIXL config
+    // Set INFINIA backend parameters
+    if (sthreads_set) {
+        params["sthreads"] = std::to_string(sthreads);
+    }
+    if (num_buffers_set) {
+        params["num_buffers"] = std::to_string(num_buffers);
+    }
+    if (num_ring_entries_set) {
+        params["num_ring_entries"] = std::to_string(num_ring_entries);
+    }
+    if (coremask_set) {
+        params["coremasks"] = coremask;
+    }
+    if (max_retries_set) {
+        params["max_retries"] = std::to_string(max_retries);
+    }
+#ifdef HAVE_RED_ASYNC_2_6
+    if (!batch_execution_mode.empty()) {
+        params["batch_execution_mode"] = batch_execution_mode;
+    }
+#endif
+
     // To also test the decision making of createXferReq
     ret = agent.createBackend("INFINIA", params, infinia);
 
@@ -822,56 +986,51 @@ main(int argc, char *argv[]) {
 
         us_t write_duration(0);
 
-        // Create descriptor lists for all transfers
-        nixl_reg_dlist_t src_reg(use_dram ? DRAM_SEG : VRAM_SEG);
-        nixl_reg_dlist_t obj_reg(OBJ_SEG);
+        // One NIXL request maps to one Infinia BatchTask. Partition the total
+        // transfers evenly across requests while keeping every request non-empty.
+        for (int batch_idx = 0; batch_idx < num_batches; ++batch_idx) {
+            const int begin = num_transfers * batch_idx / num_batches;
+            const int end = num_transfers * (batch_idx + 1) / num_batches;
+            nixl_reg_dlist_t src_reg(use_dram ? DRAM_SEG : VRAM_SEG);
+            nixl_reg_dlist_t obj_reg(OBJ_SEG);
 
-        // Add all descriptors
-        for (int transfer_idx = 0; transfer_idx < num_transfers; transfer_idx++) {
-            if (use_dram) {
-                src_reg.addDesc(dram_buf[transfer_idx]);
-            } else {
-                src_reg.addDesc(vram_buf[transfer_idx]);
+            for (int transfer_idx = begin; transfer_idx < end; ++transfer_idx) {
+                src_reg.addDesc(use_dram ? dram_buf[transfer_idx] : vram_buf[transfer_idx]);
+                obj_reg.addDesc(ftrans[transfer_idx]);
+                printProgress(float(transfer_idx + 1) / num_transfers);
             }
-            obj_reg.addDesc(ftrans[transfer_idx]);
-            printProgress(float(transfer_idx + 1) / num_transfers);
+
+            nixl_xfer_dlist_t src_list = src_reg.trim();
+            nixl_xfer_dlist_t obj_list = obj_reg.trim();
+            nixlXferReqH *write_req = nullptr;
+            ret = agent.createXferReq(
+                NIXL_WRITE, src_list, obj_list, "INFINIA_Tester", write_req, transfer_params_ptr);
+            if (ret != NIXL_SUCCESS) {
+                if (write_req != nullptr) {
+                    write_reqs.push_back(write_req);
+                }
+                std::cerr << "Failed to create write batch " << batch_idx << ": " << ret
+                          << std::endl;
+                rc = -5;
+                goto cleanup;
+            }
+            write_reqs.push_back(write_req);
         }
-        std::cout << "\nAll descriptors added." << std::endl;
+        std::cout << "\nCreated " << write_reqs.size() << " write BatchTasks." << std::endl;
 
-        // Create transfer lists
-        nixl_xfer_dlist_t src_list = src_reg.trim();
-        nixl_xfer_dlist_t obj_list = obj_reg.trim();
-
-        // Create single transfer request for all transfers
-        ret = agent.createXferReq(NIXL_WRITE, src_list, obj_list, "INFINIA_Tester", write_req);
-        if (ret != NIXL_SUCCESS) {
-            std::cerr << "Failed to create write transfer request " << ret << std::endl;
-            rc = -5;
-            goto cleanup;
-        }
-        std::cout << "Write transfer request created." << std::endl;
-
-        std::cout << " Post NIXL_WRITE request to Infinia KV dataset (INFINIA backend)\n";
         for (unsigned int iter = 0; iter < iterations; iter++) {
             us_t iter_start = getUs();
 
-            status = agent.postXferReq(write_req);
-            if (status < 0) {
-                std::cerr << "Failed to post write transfer request " << status << std::endl;
-                rc = -6;
+            std::cout << " Starting all " << write_reqs.size() << " write BatchTasks\n";
+            concurrentXferResult result = post_and_wait_all(agent, write_reqs);
+            if (result.status != NIXL_SUCCESS) {
+                std::cerr << "Write batch " << result.request_index
+                          << (result.stage == concurrentXferStage_t::POST ?
+                                  " failed to start: " :
+                                  " failed while waiting: ")
+                          << result.status << std::endl;
+                rc = result.stage == concurrentXferStage_t::POST ? -6 : -7;
                 goto cleanup;
-            }
-
-            std::cout << " Infinia NIXL_WRITE has been posted\n";
-            std::cout << " Waiting for completion\n";
-
-            while (status == NIXL_IN_PROG) {
-                status = agent.getXferStatus(write_req);
-                if (status < 0) {
-                    std::cerr << "Error during write transfer " << status << std::endl;
-                    rc = -7;
-                    goto cleanup;
-                }
             }
 
             us_t iter_end = getUs();
@@ -883,8 +1042,7 @@ main(int argc, char *argv[]) {
         }
 
         std::cout << " Completed writing data to Infinia KV dataset.\n";
-        agent.releaseXferReq(write_req);
-        write_req = nullptr;
+        release_requests(agent, write_reqs);
         total_time += write_duration;
 
         size_t total_bytes = transfer_size * num_transfers * iterations;
@@ -989,55 +1147,49 @@ main(int argc, char *argv[]) {
 
         us_t read_duration(0);
 
-        // Create descriptor lists for all transfers
-        nixl_reg_dlist_t src_reg(use_dram ? DRAM_SEG : VRAM_SEG);
-        nixl_reg_dlist_t obj_reg(OBJ_SEG);
+        for (int batch_idx = 0; batch_idx < num_batches; ++batch_idx) {
+            const int begin = num_transfers * batch_idx / num_batches;
+            const int end = num_transfers * (batch_idx + 1) / num_batches;
+            nixl_reg_dlist_t src_reg(use_dram ? DRAM_SEG : VRAM_SEG);
+            nixl_reg_dlist_t obj_reg(OBJ_SEG);
 
-        // Add all descriptors
-        for (int transfer_idx = 0; transfer_idx < num_transfers; transfer_idx++) {
-            if (use_dram) {
-                src_reg.addDesc(dram_buf[transfer_idx]);
-            } else {
-                src_reg.addDesc(vram_buf[transfer_idx]);
+            for (int transfer_idx = begin; transfer_idx < end; ++transfer_idx) {
+                src_reg.addDesc(use_dram ? dram_buf[transfer_idx] : vram_buf[transfer_idx]);
+                obj_reg.addDesc(ftrans[transfer_idx]);
+                printProgress(float(transfer_idx + 1) / num_transfers);
             }
-            obj_reg.addDesc(ftrans[transfer_idx]);
-            printProgress(float(transfer_idx + 1) / num_transfers);
-        }
-        std::cout << "\nAll descriptors added." << std::endl;
 
-        // Create transfer lists
-        nixl_xfer_dlist_t src_list = src_reg.trim();
-        nixl_xfer_dlist_t obj_list = obj_reg.trim();
-
-        // Create single transfer request for all transfers
-        ret = agent.createXferReq(NIXL_READ, src_list, obj_list, "INFINIA_Tester", read_req);
-        if (ret != NIXL_SUCCESS) {
-            std::cerr << "Failed to create read transfer request " << ret << std::endl;
-            rc = -5;
-            goto cleanup;
+            nixl_xfer_dlist_t src_list = src_reg.trim();
+            nixl_xfer_dlist_t obj_list = obj_reg.trim();
+            nixlXferReqH *read_req = nullptr;
+            ret = agent.createXferReq(
+                NIXL_READ, src_list, obj_list, "INFINIA_Tester", read_req, transfer_params_ptr);
+            if (ret != NIXL_SUCCESS) {
+                if (read_req != nullptr) {
+                    read_reqs.push_back(read_req);
+                }
+                std::cerr << "Failed to create read batch " << batch_idx << ": " << ret
+                          << std::endl;
+                rc = -5;
+                goto cleanup;
+            }
+            read_reqs.push_back(read_req);
         }
-        std::cout << "Read transfer request created." << std::endl;
+        std::cout << "\nCreated " << read_reqs.size() << " read BatchTasks." << std::endl;
 
         for (unsigned int iter = 0; iter < iterations; iter++) {
             us_t iter_start = getUs();
 
-            status = agent.postXferReq(read_req);
-            if (status < 0) {
-                std::cerr << "Failed to post read transfer request " << status << std::endl;
-                rc = -6;
+            std::cout << " Starting all " << read_reqs.size() << " read BatchTasks\n";
+            concurrentXferResult result = post_and_wait_all(agent, read_reqs);
+            if (result.status != NIXL_SUCCESS) {
+                std::cerr << "Read batch " << result.request_index
+                          << (result.stage == concurrentXferStage_t::POST ?
+                                  " failed to start: " :
+                                  " failed while waiting: ")
+                          << result.status << std::endl;
+                rc = result.stage == concurrentXferStage_t::POST ? -6 : -7;
                 goto cleanup;
-            }
-
-            std::cout << " Infinia NIXL_READ has been posted\n";
-            std::cout << " Waiting for completion\n";
-
-            while (status != NIXL_SUCCESS) {
-                status = agent.getXferStatus(read_req);
-                if (status < 0) {
-                    std::cerr << "Error during read transfer " << status << std::endl;
-                    rc = -7;
-                    goto cleanup;
-                }
             }
 
             us_t iter_end = getUs();
@@ -1049,8 +1201,7 @@ main(int argc, char *argv[]) {
         }
 
         std::cout << " Completed reading data from Infinia KV dataset.\n";
-        agent.releaseXferReq(read_req);
-        read_req = nullptr;
+        release_requests(agent, read_reqs);
         total_time += read_duration;
 
         size_t total_bytes = transfer_size * num_transfers * iterations;
@@ -1117,13 +1268,9 @@ cleanup:
     us_t cleanup_start = getUs();
     printProgress(1.0);
 
-    // Cleanup transfer request handles
-    if (write_req != nullptr) {
-        agent.releaseXferReq(write_req);
-    }
-    if (read_req != nullptr) {
-        agent.releaseXferReq(read_req);
-    }
+    // Cleanup any handles retained after a partial create/post/wait failure.
+    release_requests(agent, write_reqs);
+    release_requests(agent, read_reqs);
 
     // Cleanup resources
     agent.deregisterMem(obj_for_infinia);
@@ -1132,7 +1279,13 @@ cleanup:
         agent.deregisterMem(vram_for_infinia);
         for (i = 0; i < num_transfers; i++) {
             if (vram_addr[i]) {
-                cudaFree(vram_addr[i]);
+                // hipFree() is declared [[nodiscard]] in ROCm's HIP headers (unlike
+                // cudaFree()), so the return value is checked rather than discarded.
+                cudaError_t free_err = cudaFree(vram_addr[i]);
+                if (free_err != cudaSuccess) {
+                    std::cerr << "Warning: failed to free VRAM buffer " << i << ": "
+                              << cudaGetErrorString(free_err) << "\n";
+                }
             }
         }
         delete[] vram_addr;
@@ -1166,6 +1319,7 @@ cleanup:
     std::cout << "                    TEST SUMMARY                             " << std::endl;
     std::cout << "============================================================" << std::endl;
     std::cout << "Total keys:   " << num_transfers << std::endl;
+    std::cout << "BatchTasks:   " << num_batches << std::endl;
     std::cout << "Object size:  " << transfer_size << " bytes" << std::endl;
     std::cout << "Total time:   " << format_duration(total_time) << std::endl;
     std::cout << "Total data:   " << std::fixed << std::setprecision(2) << total_data_gb << " MiB"

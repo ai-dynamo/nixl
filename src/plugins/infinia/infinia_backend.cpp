@@ -1,6 +1,6 @@
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-FileCopyrightText: Copyright (c) DataDirect Networks, Inc.
+ * SPDX-FileCopyrightText: Copyright (c) 2026 DataDirect Networks, Inc.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -21,20 +21,31 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <absl/log/log.h>
+#include <absl/strings/escaping.h>
 #include <absl/strings/str_format.h>
 #include "common/nixl_log.h"
 #include "common/configuration.h"
 #include <algorithm>
 #include <cctype>
+#include <stdexcept>
 #include <type_traits>
 #include <unistd.h> // for close()
 
 #ifdef HAVE_CUDA
-#include <cuda.h>
 #include <cuda_runtime.h>
+#ifdef NIXL_HAVE_GPU_DMABUF_EXPORT
+#include <cuda.h>
+#endif
 #endif
 
 namespace {
+// Formats an object key for logging. With key_metadata a key can contain binary metadata
+// information, including NUL bytes, so non-printable bytes are escaped and the length is logged.
+std::string
+keyForLog(const std::string &key) {
+    return absl::StrFormat("'%s' (len=%zu)", absl::CHexEscape(key), key.size());
+}
+
 #ifdef HAVE_CUDA
 class cudaDeviceGuard {
 public:
@@ -46,7 +57,9 @@ public:
 
     ~cudaDeviceGuard() {
         if (should_restore_ && saved_device_ >= 0) {
-            cudaSetDevice(saved_device_);
+            // hipSetDevice() is declared [[nodiscard]] in ROCm's HIP headers (unlike
+            // cudaSetDevice()); a destructor has nowhere to propagate a failure here.
+            (void)cudaSetDevice(saved_device_);
         }
     }
 
@@ -137,7 +150,76 @@ applyConfigOverride(const char *key,
         }
     }
 }
+
+#ifdef HAVE_RED_ASYNC_2_6
+const char *
+batchExecutionModeToString(red_async::rae_batch_execution_mode_t mode) {
+    switch (mode) {
+    case red_async::rae_batch_execution_mode_t::PER_OPERATION:
+        return "per_operation";
+    case red_async::rae_batch_execution_mode_t::CACHE_BATCH:
+        return "cache_batch";
+    }
+    NIXL_WARN << "Unknown Infinia batch execution mode value: " << static_cast<unsigned>(mode);
+    return "unknown";
+}
+
+bool
+parseBatchExecutionMode(std::string_view value, red_async::rae_batch_execution_mode_t &mode) {
+    std::string normalized(value);
+    std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    std::replace(normalized.begin(), normalized.end(), '-', '_');
+
+    if (normalized == "per_operation") {
+        mode = red_async::rae_batch_execution_mode_t::PER_OPERATION;
+        return true;
+    }
+    if (normalized == "cache_batch") {
+        mode = red_async::rae_batch_execution_mode_t::CACHE_BATCH;
+        return true;
+    }
+    return false;
+}
+#endif // HAVE_RED_ASYNC_2_6
 } // namespace
+
+#ifdef HAVE_RED_ASYNC_2_6
+nixl::infinia::batchExecutionModeResolution
+nixl::infinia::resolveBatchExecutionMode(red_async::rae_batch_execution_mode_t fallback,
+                                         std::string_view toml_value,
+                                         std::string_view backend_value,
+                                         std::string_view request_value) {
+    batchExecutionModeResolution result{fallback, batchExecutionModeSource_t::DEFAULT, true};
+    const auto resolve = [&result](std::string_view value, batchExecutionModeSource_t source) {
+        if (value.empty()) {
+            return false;
+        }
+        result.source = source;
+        result.valid = parseBatchExecutionMode(value, result.mode);
+        return true;
+    };
+
+    if (resolve(request_value, batchExecutionModeSource_t::REQUEST) ||
+        resolve(backend_value, batchExecutionModeSource_t::BACKEND_PARAM) ||
+        resolve(toml_value, batchExecutionModeSource_t::TOML)) {
+        return result;
+    }
+    return result;
+}
+#endif // HAVE_RED_ASYNC_2_6
+
+nixl_status_t
+nixl::infinia::transferFailureStatus(nixl_xfer_op_t operation) noexcept {
+    if (operation == NIXL_READ) {
+        return NIXL_ERR_NOT_FOUND;
+    }
+    if (operation == NIXL_WRITE) {
+        return NIXL_SUCCESS;
+    }
+    return NIXL_ERR_BACKEND;
+}
 
 // -----------------------------------------------------------------------------
 // Infinia Engine Implementation
@@ -154,14 +236,21 @@ infinia_engine::infinia_engine(const nixlBackendInitParams *init_params)
       infinia_num_ring_entries_(INFINIA_DEFAULT_RING_ENTRIES),
       infinia_coremasks_(INFINIA_DEFAULT_COREMASK),
       use_dmabuf_(true), // Enable by default
+      key_metadata_(false),
       infinia_sthreads_set_(false),
       infinia_num_buffers_set_(false),
       infinia_num_ring_entries_set_(false),
       infinia_coremasks_set_(false),
       use_dmabuf_set_(false),
+      key_metadata_set_(false),
       batch_max_retries_set_(false),
       batch_size_set_(false),
+#ifdef HAVE_RED_ASYNC_2_6
+      initialized_(false),
+      batch_execution_mode_(INFINIA_DEFAULT_BATCH_EXECUTION_MODE) {
+#else
       initialized_(false) {
+#endif // HAVE_RED_ASYNC_2_6
 
     red_status_t rs;
 
@@ -176,6 +265,14 @@ infinia_engine::infinia_engine(const nixlBackendInitParams *init_params)
     // Initialize batch task configuration with defaults
     batch_config_.max_retries = red_async::RED_ASYNC_DEFAULT_MAX_RETRIES;
     batch_config_.batch_size = red_async::RED_ASYNC_DEFAULT_BATCH_SIZE;
+
+#ifdef HAVE_RED_ASYNC_2_6
+    std::string backend_batch_execution_mode;
+#endif // HAVE_RED_ASYNC_2_6
+
+    std::string multi_tenants;
+    bool single_tenant_params = false;
+    std::string key_format;
 
     // Extract Infinia-specific configuration from custom parameters
     if (init_params->customParams) {
@@ -203,6 +300,25 @@ infinia_engine::infinia_engine(const nixlBackendInitParams *init_params)
         auto dataset_it = params->find("dataset");
         if (dataset_it != params->end()) {
             infinia_dataset_ = dataset_it->second;
+        }
+
+        // Remember whether the caller gave any single-tenant parameter. The members hold the
+        // defaults before this, so they cannot tell.
+        for (const char *key : {"tenant", "subtenant", "dataset"}) {
+            auto it = params->find(key);
+            single_tenant_params |= it != params->end() && !it->second.empty();
+        }
+
+        // Look for the tenants list of multi-tenant mode
+        auto tenants_it = params->find("tenants");
+        if (tenants_it != params->end()) {
+            multi_tenants = tenants_it->second;
+        }
+
+        // Look for the key format of multi-tenant mode
+        auto key_format_it = params->find("key_format");
+        if (key_format_it != params->end()) {
+            key_format = key_format_it->second;
         }
 
         // Look for Infinia sthreads configuration
@@ -271,6 +387,22 @@ infinia_engine::infinia_engine(const nixlBackendInitParams *init_params)
             }
         }
 
+        // Look for the key metadata information configuration
+        auto key_metadata_it = params->find("key_metadata");
+        if (key_metadata_it != params->end() && !key_metadata_it->second.empty()) {
+            try {
+                key_metadata_ = nixl::config::configTraits<bool>::convert(key_metadata_it->second);
+                key_metadata_set_ = true;
+            }
+            catch (const std::exception &) {
+                NIXL_ERROR << absl::StrFormat("Invalid key_metadata value '%s'; expected true or "
+                                              "false",
+                                              key_metadata_it->second.c_str());
+                initErr = true;
+                return;
+            }
+        }
+
         // Look for Infinia max_retries configuration
         auto max_retries_it = params->find("max_retries");
         if (max_retries_it != params->end() && !max_retries_it->second.empty()) {
@@ -298,6 +430,37 @@ infinia_engine::infinia_engine(const nixlBackendInitParams *init_params)
                                              red_async::RED_ASYNC_DEFAULT_BATCH_SIZE);
             }
         }
+
+#ifdef HAVE_RED_ASYNC_2_6
+        auto batch_execution_mode_it = params->find("batch_execution_mode");
+        if (batch_execution_mode_it != params->end() && !batch_execution_mode_it->second.empty()) {
+            backend_batch_execution_mode = batch_execution_mode_it->second;
+        }
+#endif // HAVE_RED_ASYNC_2_6
+    }
+
+    // key_format only has a meaning in multi-tenant mode, so giving it alone is a mistake.
+    if (multi_tenants.empty() && !key_format.empty()) {
+        NIXL_ERROR << "Invalid config: the key_format parameter needs the tenants parameter";
+        initErr = true;
+        return;
+    }
+
+    // A non-empty tenants parameter turns multi-tenant mode on and replaces the tenant, subtenant
+    // and dataset parameters, so giving both fails start-up. libred checks the list itself.
+    if (!multi_tenants.empty()) {
+        if (single_tenant_params) {
+            NIXL_ERROR
+                << "Invalid config: the tenants parameter cannot be combined with the tenant, "
+                   "subtenant or dataset parameters; use one or the other";
+            initErr = true;
+            return;
+        }
+#ifndef HAVE_RED_ASYNC_2_6
+        NIXL_ERROR << "The tenants setting needs Infinia SDK 2.6 or above";
+        initErr = true;
+        return;
+#endif
     }
 
     // Environment or config-file override for cluster
@@ -341,21 +504,81 @@ infinia_engine::infinia_engine(const nixlBackendInitParams *init_params)
 
     applyConfigOverride<bool>("infinia.use_dmabuf", use_dmabuf_, &use_dmabuf_set_);
 
+    applyConfigOverride<bool>("infinia.key_metadata", key_metadata_, &key_metadata_set_);
+
+    // key_metadata false: an OBJ key is used as given as the object name.
+    // key_metadata true: an OBJ key may contain metadata information. The Infinia client
+    // library consumes it, it is not part of the object name, and invalid metadata information
+    // fails the operation or the batch. See "Device ID to Object Key Mapping" in README.md.
+    // The flag is set on each BatchTask (BatchTask::set_key_metadata()).
+#ifndef HAVE_RED_ASYNC_2_6
+    if (key_metadata_) {
+        NIXL_ERROR << "The key_metadata setting needs Infinia SDK 2.6 or above";
+        initErr = true;
+        return;
+    }
+#endif // !HAVE_RED_ASYNC_2_6
+
+#ifdef HAVE_RED_ASYNC_2_6
+    std::string toml_batch_execution_mode;
+    if (backend_batch_execution_mode.empty()) {
+        toml_batch_execution_mode =
+            nixl::config::getValueOptional<std::string>("infinia.batch_execution_mode")
+                .value_or(std::string{});
+    }
+    // Resolve only the effective mode: a backend parameter masks lower-priority
+    // environment/TOML values, including malformed ones.
+    const auto mode_resolution =
+        nixl::infinia::resolveBatchExecutionMode(INFINIA_DEFAULT_BATCH_EXECUTION_MODE,
+                                                 toml_batch_execution_mode,
+                                                 backend_batch_execution_mode);
+    if (!mode_resolution.valid) {
+        const bool backend_value =
+            mode_resolution.source == nixl::infinia::batchExecutionModeSource_t::BACKEND_PARAM;
+        const auto &invalid_value =
+            backend_value ? backend_batch_execution_mode : toml_batch_execution_mode;
+        NIXL_ERROR << absl::StrFormat(
+            "Invalid %sbatch_execution_mode value '%s'; expected per_operation or cache_batch",
+            backend_value ? "" : "infinia.",
+            invalid_value.c_str());
+        initErr = true;
+        return;
+    }
+    batch_execution_mode_ = mode_resolution.mode;
+#endif // HAVE_RED_ASYNC_2_6
+
+    // In multi-tenant mode the tenants list decides the identity. A tenant, subtenant or dataset
+    // from the environment or the config file is dropped and the defaults are not filled in, so
+    // the configuration carries no single-tenant identity.
+    if (!multi_tenants.empty()) {
+        const auto env_tenant = nixl::config::getValueOptional<std::string>(RED_TENANT_ENV);
+        const auto env_dataset = nixl::config::getValueOptional<std::string>(RED_DATASET_ENV);
+        if ((env_tenant && !env_tenant->empty()) || (env_dataset && !env_dataset->empty())) {
+            NIXL_WARN << "Ignoring tenant, subtenant and dataset from the environment or the "
+                         "config file: the tenants parameter is set";
+        }
+        infinia_tenant_.clear();
+        infinia_subtenant_.clear();
+        infinia_dataset_.clear();
+    }
+
     // Set default params if not provided
     if (infinia_cluster_.empty()) {
         infinia_cluster_ = INFINIA_DEFAULT_CLUSTER;
     }
 
-    if (infinia_tenant_.empty()) {
-        infinia_tenant_ = INFINIA_DEFAULT_TENANT;
-    }
+    if (multi_tenants.empty()) {
+        if (infinia_tenant_.empty()) {
+            infinia_tenant_ = INFINIA_DEFAULT_TENANT;
+        }
 
-    if (infinia_subtenant_.empty()) {
-        infinia_subtenant_ = INFINIA_DEFAULT_SUBTENANT;
-    }
+        if (infinia_subtenant_.empty()) {
+            infinia_subtenant_ = INFINIA_DEFAULT_SUBTENANT;
+        }
 
-    if (infinia_dataset_.empty()) {
-        infinia_dataset_ = INFINIA_DEFAULT_DATASET;
+        if (infinia_dataset_.empty()) {
+            infinia_dataset_ = INFINIA_DEFAULT_DATASET;
+        }
     }
 
     // Only apply default coremask if it was never explicitly set
@@ -367,6 +590,23 @@ infinia_engine::infinia_engine(const nixlBackendInitParams *init_params)
     NIXL_DEBUG << absl::StrFormat(
         "INFINIA effective config: cluster=%s tenant=%s subtenant=%s dataset=%s "
         "sthreads=%u num_buffers=%u num_ring_entries=%u coremasks=%s use_dmabuf=%s "
+        "key_metadata=%s "
+#ifdef HAVE_RED_ASYNC_2_6
+        "max_retries=%zu batch_size=%zu batch_execution_mode=%s",
+        infinia_cluster_.c_str(),
+        infinia_tenant_.c_str(),
+        infinia_subtenant_.c_str(),
+        infinia_dataset_.c_str(),
+        infinia_sthreads_,
+        infinia_num_buffers_,
+        infinia_num_ring_entries_,
+        infinia_coremasks_.c_str(),
+        use_dmabuf_ ? "true" : "false",
+        key_metadata_ ? "true" : "false",
+        batch_config_.max_retries,
+        batch_config_.batch_size,
+        batchExecutionModeToString(batch_execution_mode_));
+#else
         "max_retries=%zu batch_size=%zu",
         infinia_cluster_.c_str(),
         infinia_tenant_.c_str(),
@@ -377,8 +617,10 @@ infinia_engine::infinia_engine(const nixlBackendInitParams *init_params)
         infinia_num_ring_entries_,
         infinia_coremasks_.c_str(),
         use_dmabuf_ ? "true" : "false",
+        key_metadata_ ? "true" : "false",
         batch_config_.max_retries,
         batch_config_.batch_size);
+#endif // HAVE_RED_ASYNC_2_6
 
     client_ = std::make_shared<InfiniaClient>(infinia_cluster_,
                                               infinia_tenant_,
@@ -388,6 +630,7 @@ infinia_engine::infinia_engine(const nixlBackendInitParams *init_params)
                                               infinia_num_buffers_,
                                               infinia_num_ring_entries_,
                                               infinia_coremasks_);
+    client_->setMultiTenants(multi_tenants, key_format);
 
     rs = client_->initialize();
     if (rs != RED_SUCCESS) {
@@ -396,13 +639,26 @@ infinia_engine::infinia_engine(const nixlBackendInitParams *init_params)
         return;
     }
 
+#ifdef HAVE_RED_ASYNC_2_6
     NIXL_INFO << absl::StrFormat("Infinia engine initialized: max_retries=%zu, "
-                                 "sthreads=%u, buffers=%u, entries=%u, coremask=%s",
+                                 "batch_execution_mode=%s, sthreads=%u, buffers=%u, "
+                                 "entries=%u, coremask=%s",
+                                 batch_config_.max_retries,
+                                 batchExecutionModeToString(batch_execution_mode_),
+                                 infinia_sthreads_,
+                                 infinia_num_buffers_,
+                                 infinia_num_ring_entries_,
+                                 infinia_coremasks_);
+#else
+    NIXL_INFO << absl::StrFormat("Infinia engine initialized: max_retries=%zu, "
+                                 "sthreads=%u, buffers=%u, "
+                                 "entries=%u, coremask=%s",
                                  batch_config_.max_retries,
                                  infinia_sthreads_,
                                  infinia_num_buffers_,
                                  infinia_num_ring_entries_,
                                  infinia_coremasks_);
+#endif // HAVE_RED_ASYNC_2_6
 
     initialized_ = true;
 }
@@ -422,31 +678,19 @@ infinia_engine::registerGpuMemoryDmabuf(const nixlBlobDesc &mem, nixlInfiniaMeta
         return NIXL_ERR_NOT_SUPPORTED;
     }
 
+#ifndef NIXL_HAVE_GPU_DMABUF_EXPORT
+    // Meson did not define NIXL_HAVE_GPU_DMABUF_EXPORT because its header probe did not
+    // find the DMA-BUF export symbols (CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD and
+    // cuMemGetHandleForAddressRange, or their HIP equivalents) in the installed toolkit.
+    // Fall back to traditional registration.
+    (void)mem;
+    (void)metadata;
+    return NIXL_ERR_NOT_SUPPORTED;
+#else
     cudaDeviceGuard device_guard;
 
-    CUdeviceptr dev_ptr = (CUdeviceptr)mem.addr;
     int dmabuf_fd = -1;
     void *buffer = reinterpret_cast<void *>(mem.addr);
-
-    cudaError_t cuda_err = cudaSetDevice(mem.devId);
-    if (cuda_err != cudaSuccess) {
-        NIXL_WARN << absl::StrFormat("Failed to set CUDA device %d: %s, "
-                                     "falling back to traditional registration",
-                                     (int)mem.devId,
-                                     cudaGetErrorString(cuda_err));
-        return NIXL_ERR_NOT_SUPPORTED;
-    }
-
-    int supported = 0;
-    CUdevice cuda_dev;
-    CUresult cu_res = cuDeviceGet(&cuda_dev, mem.devId);
-    if (cu_res == CUDA_SUCCESS) {
-        cu_res = cuDeviceGetAttribute(&supported, CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED, cuda_dev);
-    }
-    if (cu_res != CUDA_SUCCESS || !supported) {
-        NIXL_DEBUG << "DMA-BUF not supported on this GPU, using traditional registration";
-        return NIXL_ERR_NOT_SUPPORTED;
-    }
 
     static size_t host_page_size = sysconf(_SC_PAGESIZE);
     bool is_aligned = (mem.len % host_page_size) == 0 && ((mem.addr % host_page_size) == 0);
@@ -461,7 +705,23 @@ infinia_engine::registerGpuMemoryDmabuf(const nixlBlobDesc &mem, nixlInfiniaMeta
         return NIXL_ERR_NOT_SUPPORTED;
     }
 
-    cu_res = cuMemGetHandleForAddressRange(
+    cudaError_t cuda_err = cudaSetDevice(mem.devId);
+    if (cuda_err != cudaSuccess) {
+        NIXL_WARN << absl::StrFormat("Failed to set CUDA device %d: %s, "
+                                     "falling back to traditional registration",
+                                     (int)mem.devId,
+                                     cudaGetErrorString(cuda_err));
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
+
+    // No separate "is DMA-BUF supported" pre-check: CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED
+    // has no HIP mapping on all installed ROCm releases (e.g. absent on ROCm 7.2.4,
+    // confirmed present by ROCm 7.0+'s rocminfo DMAbuf Support field, just not yet exposed
+    // as a HIP device attribute). cuMemGetHandleForAddressRange /
+    // hipMemGetHandleForAddressRange itself reports failure when the export isn't
+    // supported, so its own return status is the support check.
+    CUdeviceptr dev_ptr = (CUdeviceptr)mem.addr;
+    CUresult cu_res = cuMemGetHandleForAddressRange(
         &dmabuf_fd, dev_ptr, mem.len, CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 0);
 
     if (cu_res != CUDA_SUCCESS || dmabuf_fd < 0) {
@@ -476,6 +736,8 @@ infinia_engine::registerGpuMemoryDmabuf(const nixlBlobDesc &mem, nixlInfiniaMeta
                                   mem.addr,
                                   mem.len);
 
+    // The same memory region of the mem.addr, mem.len could not be registered multiple
+    // times in the same process
     red_status_t rs =
         red_async::red_config_t::register_user_dmabuf(dmabuf_fd, // DMA-BUF file descriptor
                                                       0, // offset
@@ -487,12 +749,12 @@ infinia_engine::registerGpuMemoryDmabuf(const nixlBlobDesc &mem, nixlInfiniaMeta
     if (rs == RED_SUCCESS) {
         metadata->dmabuf_fd = dmabuf_fd;
         NIXL_DEBUG << absl::StrFormat("Successfully registered GPU memory via DMA-BUF "
-                                      "(fd=%d devId=0x%lx addr=%p len=%zu key=\'%s\'",
+                                      "(fd=%d devId=0x%lx addr=%p len=%zu key=%s",
                                       dmabuf_fd,
                                       metadata->devId,
                                       metadata->buffer,
                                       metadata->length,
-                                      metadata->objKey.c_str());
+                                      keyForLog(metadata->objKey));
         return NIXL_SUCCESS;
     } else {
         NIXL_ERROR << absl::StrFormat(
@@ -504,6 +766,7 @@ infinia_engine::registerGpuMemoryDmabuf(const nixlBlobDesc &mem, nixlInfiniaMeta
         close(dmabuf_fd);
         return NIXL_ERR_BACKEND;
     }
+#endif // NIXL_HAVE_GPU_DMABUF_EXPORT
 }
 
 nixl_status_t
@@ -573,13 +836,13 @@ infinia_engine::registerMem(const nixlBlobDesc &mem,
                             nixlBackendMD *&out) {
 
     NIXL_DEBUG << absl::StrFormat(
-        "INFINIA: REGISTER mem=%s addr=0x%lx len=%zu (%.2f MiB) devId=0x%lx meta='%s'",
+        "INFINIA: REGISTER mem=%s addr=0x%lx len=%zu (%.2f MiB) devId=0x%lx meta=%s",
         memTypeToStr(nixl_mem),
         mem.addr,
         mem.len,
         mem.len / (1024.0 * 1024.0),
         mem.devId,
-        mem.metaInfo.c_str());
+        keyForLog(mem.metaInfo));
 
     if (!initialized_) {
         return NIXL_ERR_BACKEND;
@@ -672,13 +935,13 @@ infinia_engine::deregisterMem(nixlBackendMD *meta) {
     std::unique_ptr<nixlInfiniaMetadata> infinia_meta(static_cast<nixlInfiniaMetadata *>(meta));
 
     NIXL_DEBUG << absl::StrFormat(
-        "INFINIA: DEREGISTER mem=%s addr=%p len=%zu (%.2f MiB) devId=0x%lx key='%s'",
+        "INFINIA: DEREGISTER mem=%s addr=%p len=%zu (%.2f MiB) devId=0x%lx key=%s",
         memTypeToStr(infinia_meta->nixlMem),
         infinia_meta->buffer,
         infinia_meta->length,
         infinia_meta->length / (1024.0 * 1024.0),
         infinia_meta->devId,
-        infinia_meta->objKey.c_str());
+        keyForLog(infinia_meta->objKey));
 
     // Remove from mapping (thread-safe)
     devid_to_key_map_.erase(infinia_meta->devId);
@@ -727,8 +990,18 @@ infinia_engine::queryMem(const nixl_reg_dlist_t &descs,
     // This handles skipped descriptors and maintains proper ordering
     resp.assign(descs.descCount(), std::nullopt);
 
-    // Create a BatchTask for this queryMem call and reserve capacity
+    // Create a BatchTask for this queryMem call and reserve capacity. queryMem()
+    // uses the backend-level execution mode; per-request transfer overrides do
+    // not apply here.
     red_async::BatchTask batch_task(client_->getConfig(), &batch_config_);
+#ifdef HAVE_RED_ASYNC_2_6
+    // queryMem must strip the key metadata too, so a HEAD finds the object the writer stored.
+    if (const red_status_t ks = batch_task.set_key_metadata(key_metadata_); ks != RED_SUCCESS) {
+        NIXL_ERROR << "Failed to set key metadata on the HEAD batch: status="
+                   << static_cast<int>(ks);
+        return NIXL_ERR_BACKEND;
+    }
+#endif // HAVE_RED_ASYNC_2_6
     batch_task.reserve(descs.descCount());
 
     // Storage for keys and stat buffers (must persist until batch completes)
@@ -776,18 +1049,48 @@ infinia_engine::queryMem(const nixl_reg_dlist_t &descs,
         batch_task.add_operation(std::move(op));
     }
 
-    // Execute the batch ops in parallel
+    // Execute the HEAD batch using the backend-level mode. CACHE_BATCH supports
+    // CACHE_HEAD natively; there is intentionally no mode fallback on failure.
+#ifdef HAVE_RED_ASYNC_2_6
+    red_status_t rs = batch_task.start(batch_execution_mode_);
+#else
     red_status_t rs = batch_task.start();
+#endif // HAVE_RED_ASYNC_2_6
+
     if (rs != RED_SUCCESS) {
-        NIXL_ERROR << "Failed to start HEAD batch: status=" << static_cast<int>(rs);
-        return NIXL_ERR_BACKEND;
+        NIXL_WARN << absl::StrFormat(
+            "Failed to start HEAD batch (status=%d) - treating all keys as not found. "
+            "Inference continues with cache misses.",
+            static_cast<int>(rs));
+        return NIXL_SUCCESS;
     }
 
     // Wait for completion (blocks until all operations complete)
-    batch_task.wait();
+    try {
+        batch_task.wait();
+    }
+    catch (const std::exception &e) {
+        NIXL_WARN << absl::StrFormat(
+            "Exception during HEAD batch wait: %s - treating all keys as not found. "
+            "Inference continues with cache misses.",
+            e.what());
+        return NIXL_SUCCESS;
+    }
 
     // Get results (wait() guarantees batch is ready)
-    auto result = batch_task.get_result();
+    red_async::rae_batch_task_result_t result;
+    try {
+        result = batch_task.get_result();
+    }
+    catch (const std::exception &e) {
+        NIXL_WARN << absl::StrFormat(
+            "Exception getting HEAD batch results: %s - treating all keys as not found. "
+            "Inference continues with cache misses.",
+            e.what());
+        return NIXL_SUCCESS;
+    }
+
+    size_t failed_operations = 0;
 
     // Process results using index mapping to maintain descriptor order
     for (size_t op_idx = 0; op_idx < result.operation_results.size(); ++op_idx) {
@@ -797,20 +1100,29 @@ infinia_engine::queryMem(const nixl_reg_dlist_t &descs,
         if (op_result.status == RED_SUCCESS) {
             // Key exists
             resp[desc_idx] = nixl_query_resp_t{nixl_b_params_t{}};
-            NIXL_DEBUG << absl::StrFormat("INFINIA: QUERYMEM key='%s' found=true",
-                                          keys[op_idx].c_str());
+            NIXL_DEBUG << absl::StrFormat("INFINIA: QUERYMEM key=%s found=true",
+                                          keyForLog(keys[op_idx]));
         } else if (op_result.status == RED_ENOENT) {
             // Key does not exist
             resp[desc_idx] = std::nullopt;
-            NIXL_DEBUG << absl::StrFormat("INFINIA: QUERYMEM key='%s' found=false",
-                                          keys[op_idx].c_str());
+            NIXL_DEBUG << absl::StrFormat("INFINIA: QUERYMEM key=%s found=false",
+                                          keyForLog(keys[op_idx]));
         } else {
             // Other error - treat as key not found
-            NIXL_WARN << absl::StrFormat("HEAD operation for key '%s' failed: status=%d",
-                                         keys[op_idx].c_str(),
+            NIXL_WARN << absl::StrFormat("HEAD operation for key %s failed: status=%d",
+                                         keyForLog(keys[op_idx]),
                                          static_cast<int>(op_result.status));
             resp[desc_idx] = std::nullopt;
+            failed_operations++;
         }
+    }
+
+    if (failed_operations > 0) {
+        NIXL_WARN << absl::StrFormat(
+            "INFINIA QUERYMEM: %zu/%zu HEAD operations failed - treating them as cache misses. "
+            "Inference continues but may experience performance degradation.",
+            failed_operations,
+            result.operation_results.size());
     }
 
     return NIXL_SUCCESS;
@@ -875,8 +1187,36 @@ infinia_engine::prepXfer(const nixl_xfer_op_t &operation,
     }
 
     try {
+#ifdef HAVE_RED_ASYNC_2_6
+        // customParam is the existing backend-specific escape hatch in NIXL,
+        // not a namespaced/free-form option. Infinia reserves the whole value
+        // for this execution-mode override; it cannot be combined with another
+        // Infinia customParam convention.
+        const std::string_view request_mode = opt_args ? opt_args->customParam : std::string_view{};
+        const auto mode_resolution =
+            nixl::infinia::resolveBatchExecutionMode(batch_execution_mode_, {}, {}, request_mode);
+        if (!mode_resolution.valid) {
+            NIXL_ERROR << absl::StrFormat(
+                "Invalid request batch_execution_mode value '%s'; expected per_operation or "
+                "cache_batch",
+                opt_args->customParam.c_str());
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        const auto execution_mode = mode_resolution.mode;
+
+        auto backend_handle = std::make_unique<nixlInfiniaBackendReqH>(operation,
+                                                                       local,
+                                                                       remote,
+                                                                       remote_agent,
+                                                                       opt_args,
+                                                                       client_,
+                                                                       batch_config_,
+                                                                       key_metadata_,
+                                                                       execution_mode);
+#else
         auto backend_handle = std::make_unique<nixlInfiniaBackendReqH>(
             operation, local, remote, remote_agent, opt_args, client_, batch_config_);
+#endif // HAVE_RED_ASYNC_2_6
 
         // Reserve capacity to prevent vector reallocation
         backend_handle->reserveOperations(local.descCount());
@@ -900,8 +1240,8 @@ infinia_engine::prepXfer(const nixl_xfer_op_t &operation,
                     if (devid_to_key_map_.size() <= 10) {
                         NIXL_DEBUG << "  --- Current devid_to_key_map_ contents ---";
                         for (const auto &[dev_id, key_str] : devid_to_key_map_) {
-                            NIXL_DEBUG << "    devId 0x" << std::hex << dev_id << std::dec
-                                       << " -> \"" << key_str << "\"";
+                            NIXL_DEBUG << "    devId 0x" << std::hex << dev_id << std::dec << " -> "
+                                       << keyForLog(key_str);
                         }
                     }
 
@@ -965,9 +1305,9 @@ infinia_engine::prepXfer(const nixl_xfer_op_t &operation,
                 op_type, key, val, local_it->len, iomem_handle, local_metadata->nixlMem);
 
             NIXL_DEBUG << absl::StrFormat(
-                "INFINIA: ADDED OPERATION op=%s key='%s' addr=%p size=%zu mem_type=%s",
+                "INFINIA: ADDED OPERATION op=%s key=%s addr=%p size=%zu mem_type=%s",
                 op_type == red_async::RED_ASYNC_OP_CACHE_GET ? "GET" : "PUT",
-                key.c_str(),
+                keyForLog(key),
                 val,
                 local_it->len,
                 memTypeToStr(local_metadata->nixlMem));
@@ -1073,6 +1413,43 @@ infinia_engine::loadLocalMD(nixlBackendMD *input, nixlBackendMD *&output) {
 // Infinia Request Handle Implementation
 // -----------------------------------------------------------------------------
 
+#ifdef HAVE_RED_ASYNC_2_6
+nixlInfiniaBackendReqH::nixlInfiniaBackendReqH(
+    const nixl_xfer_op_t &operation,
+    const nixl_meta_dlist_t &local,
+    const nixl_meta_dlist_t &remote,
+    const std::string &remote_agent,
+    const nixl_opt_b_args_t *opt_args,
+    const std::shared_ptr<InfiniaClient> &client,
+    const red_async::rae_batch_config_t &batch_config,
+    bool key_metadata,
+    red_async::rae_batch_execution_mode_t batch_execution_mode)
+    : operation_(operation),
+      local_(local),
+      remote_(remote),
+      remote_agent_(remote_agent),
+      transfer_prepared_(false),
+      transfer_posted_(false),
+      transfer_completed_(false),
+      transfer_status_(RED_SUCCESS),
+      client_(client),
+      batch_config_(batch_config),
+      batch_execution_mode_(batch_execution_mode),
+      batch_task_(client->getConfig(), &batch_config) {
+
+    // Must happen before start(); it survives reset_state(). A failure is a plugin bug and the
+    // exception makes prepXfer() fail the request.
+    if (const red_status_t ks = batch_task_.set_key_metadata(key_metadata); ks != RED_SUCCESS) {
+        NIXL_ERROR << "Failed to set key metadata on the batch task: status="
+                   << static_cast<int>(ks);
+        throw std::runtime_error("set_key_metadata failed");
+    }
+
+    NIXL_DEBUG << absl::StrFormat("Created Infinia request handle for %s operation, mode=%s",
+                                  (operation_ == NIXL_READ) ? "READ" : "WRITE",
+                                  batchExecutionModeToString(batch_execution_mode_));
+}
+#else
 nixlInfiniaBackendReqH::nixlInfiniaBackendReqH(const nixl_xfer_op_t &operation,
                                                const nixl_meta_dlist_t &local,
                                                const nixl_meta_dlist_t &remote,
@@ -1095,6 +1472,7 @@ nixlInfiniaBackendReqH::nixlInfiniaBackendReqH(const nixl_xfer_op_t &operation,
     NIXL_DEBUG << absl::StrFormat("Created Infinia request handle for %s operation",
                                   (operation_ == NIXL_READ) ? "READ" : "WRITE");
 }
+#endif // HAVE_RED_ASYNC_2_6
 
 nixlInfiniaBackendReqH::~nixlInfiniaBackendReqH() {
     NIXL_DEBUG << "Destroying Infinia request handle";
@@ -1211,29 +1589,56 @@ nixlInfiniaBackendReqH::postTransfer() {
 
     // Start all operations using BatchTask API
     try {
-        NIXL_DEBUG << absl::StrFormat("Starting batch with config: max_retries=%zu",
-                                      batch_config_.max_retries);
+#ifdef HAVE_RED_ASYNC_2_6
+        NIXL_DEBUG << absl::StrFormat("Starting batch with config: max_retries=%zu mode=%s",
+                                      batch_config_.max_retries,
+                                      batchExecutionModeToString(batch_execution_mode_));
 
         // Start all operations in parallel
+        red_status_t rs = batch_task_.start(batch_execution_mode_);
+#else
+        // Start all operations in parallel
         red_status_t rs = batch_task_.start();
+#endif // HAVE_RED_ASYNC_2_6
+
 
         if (rs == RED_SUCCESS) {
             transfer_posted_ = true;
             return NIXL_IN_PROG;
         } else if (rs == RED_EAGAIN) {
             NIXL_ERROR << "Too many operations hit RED_EAGAIN during submission";
-            return NIXL_ERR_BACKEND;
+            if (operation_ == NIXL_READ) {
+                NIXL_WARN << "INFINIA READ submission failed (RED_EAGAIN) - treating as cache miss";
+            } else if (operation_ == NIXL_WRITE) {
+                NIXL_WARN
+                    << "INFINIA WRITE submission failed (RED_EAGAIN) - skipping cache population";
+            }
+            return nixl::infinia::transferFailureStatus(operation_);
         } else if (rs == RED_EINVAL) {
             NIXL_ERROR << "BatchTask already started or invalid state";
             return NIXL_ERR_INVALID_PARAM;
         } else {
             NIXL_ERROR << "Failed to start batch: status=" << static_cast<int>(rs);
-            return NIXL_ERR_BACKEND;
+            if (operation_ == NIXL_READ) {
+                NIXL_WARN << absl::StrFormat(
+                    "INFINIA READ batch start failed (status=%d) - treating as cache miss.",
+                    static_cast<int>(rs));
+            } else if (operation_ == NIXL_WRITE) {
+                NIXL_WARN << absl::StrFormat(
+                    "INFINIA WRITE batch start failed (status=%d) - skipping cache population.",
+                    static_cast<int>(rs));
+            }
+            return nixl::infinia::transferFailureStatus(operation_);
         }
     }
     catch (const std::exception &e) {
         NIXL_ERROR << "Failed to start batch: " << e.what();
-        return NIXL_ERR_BACKEND;
+        if (operation_ == NIXL_READ) {
+            NIXL_WARN << "INFINIA READ batch start exception - treating as cache miss.";
+        } else if (operation_ == NIXL_WRITE) {
+            NIXL_WARN << "INFINIA WRITE batch start exception - skipping cache population.";
+        }
+        return nixl::infinia::transferFailureStatus(operation_);
     }
 }
 
@@ -1283,9 +1688,9 @@ nixlInfiniaBackendReqH::checkTransfer() {
                         idx < result.operation_results.size()) {
                         const auto &op_result = result.operation_results[idx];
                         NIXL_WARN << absl::StrFormat(
-                            "  Failed op[%zu]: key=\"%s\", operation=%s, status=%d",
+                            "  Failed op[%zu]: key=%s, operation=%s, status=%d",
                             idx,
-                            op_result.key.c_str(),
+                            keyForLog(op_result.key),
                             op_result.operation_type == red_async::RED_ASYNC_OP_CACHE_GET ? "GET" :
                                                                                             "PUT",
                             op_result.status);
@@ -1314,12 +1719,34 @@ nixlInfiniaBackendReqH::checkTransfer() {
         transfer_posted_ = false;
         transfer_completed_ = true;
 
+        if (transfer_status_ != RED_SUCCESS) {
+            if (operation_ == NIXL_READ) {
+                NIXL_WARN << absl::StrFormat(
+                    "INFINIA READ failed (status=%d, failed_ops=%zu/%zu) - treating as cache miss.",
+                    static_cast<int>(transfer_status_),
+                    failed_operations,
+                    total_operations);
+            } else if (operation_ == NIXL_WRITE) {
+                NIXL_WARN << absl::StrFormat("INFINIA WRITE failed (status=%d, failed_ops=%zu/%zu) "
+                                             "- skipping cache population.",
+                                             static_cast<int>(transfer_status_),
+                                             failed_operations,
+                                             total_operations);
+            }
+            return nixl::infinia::transferFailureStatus(operation_);
+        }
+
         return transfer_status_ == RED_SUCCESS ? NIXL_SUCCESS : NIXL_ERR_BACKEND;
     }
     catch (const std::exception &e) {
         NIXL_ERROR << "Exception while getting batch result: " << e.what();
         transfer_posted_ = false;
         transfer_completed_ = true;
-        return NIXL_ERR_BACKEND;
+        if (operation_ == NIXL_READ) {
+            NIXL_WARN << "INFINIA READ exception - treating as cache miss.";
+        } else if (operation_ == NIXL_WRITE) {
+            NIXL_WARN << "INFINIA WRITE exception - skipping cache population.";
+        }
+        return nixl::infinia::transferFailureStatus(operation_);
     }
 }

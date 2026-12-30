@@ -48,6 +48,14 @@ public:
 
     ~InfiniaClient();
 
+    // Tenants list and key format for multi-tenant mode, handed to libred as given. An empty key
+    // format leaves the choice to libred. Call before initialize().
+    void
+    setMultiTenants(const std::string &tenants, const std::string &key_format) {
+        multi_tenants_ = tenants;
+        key_format_ = key_format;
+    }
+
     [[nodiscard]] red_status_t
     initialize();
     void
@@ -74,6 +82,8 @@ private:
     uint32_t num_buffers_;
     uint32_t num_ring_entries_;
     std::string coremasks_;
+    std::string multi_tenants_;
+    std::string key_format_;
 
     // RED async API objects
     std::unique_ptr<red_async::red_config_t> config_;

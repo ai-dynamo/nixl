@@ -69,7 +69,19 @@ InfiniaClient::initialize() {
         config_->set_coremask(coremasks_);
     }
     config_->set_poller_thread(true); // Required for async operations
-    config_->set_num_contexts(1); // Single context for NIXL plugin
+    // Single-tenant: one context. Multi-tenant: libred uses one per listed pair and dataset.
+    config_->set_num_contexts(1);
+#ifdef HAVE_RED_ASYNC_2_6
+    if (!multi_tenants_.empty()) {
+        // libred parses and checks the list and then routes the keys of each batch itself.
+        const red_status_t ms = config_->set_multi_tenant(multi_tenants_, "", key_format_);
+        if (ms != RED_SUCCESS) {
+            NIXL_ERROR << "set_multi_tenant failed: status=" << static_cast<int>(ms);
+            config_.reset();
+            return ms;
+        }
+    }
+#endif
     config_->set_create_tenants(false); // Don't auto-create tenants but report error if not exists
     config_->set_create_dataset(false); // Don't auto-create dataset but report error if not exists
     config_->set_delete_dataset(false);

@@ -27,6 +27,13 @@ if is_variable('obj_backend_interface')
     unit_test_deps += [obj_unit_test_dep]
 endif
 
+if is_variable('infinia_backend_interface')
+    subdir('infinia')
+    if is_variable('infinia_unit_test_dep')
+        unit_test_deps += [infinia_unit_test_dep]
+    endif
+endif
+
 if is_variable('redis_backend_interface')
     subdir('redis')
     unit_test_deps += [redis_unit_test_dep]

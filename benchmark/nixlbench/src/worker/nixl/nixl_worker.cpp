@@ -33,6 +33,7 @@
 #include <memory>
 #include <numeric>
 #include <sstream>
+#include <unordered_map>
 #include "utils/neuron.h"
 #include "utils/memos_key.h"
 #include "utils/memos_pipeline.h"
@@ -452,10 +453,19 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         backend_params["connection_string"] = xferBenchConfig::azure_blob_connection_string;
         std::cout << "AZURE_BLOB backend" << std::endl;
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_INFINIA)) {
-        // INFINIA backend - configuration via RED_* environment variables or NIXL_CONFIG_FILE
-        std::cout << "INFINIA backend (plugin will use RED_* environment variables, "
-                     "NIXL_CONFIG_FILE, or defaults)"
-                  << std::endl;
+        // INFINIA backend - optional configuration via NIXL TOML config file
+        if (!xferBenchConfig::infinia_config_file.empty()) {
+            setenv("NIXL_CONFIG_FILE",
+                   xferBenchConfig::infinia_config_file.c_str(),
+                   /*overwrite=*/1);
+            std::cout << "INFINIA backend using NIXL config file (TOML): "
+                      << xferBenchConfig::infinia_config_file << std::endl;
+        } else {
+            std::cout << "INFINIA backend (plugin will use environment variables or defaults)"
+                      << std::endl;
+            std::cout << "  Tip: Use --infinia_config_file to specify a NIXL config file (TOML)"
+                      << std::endl;
+        }
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_DAOS)) {
         backend_params["pool"] = xferBenchConfig::daos_pool;
         backend_params["container"] = xferBenchConfig::daos_container;
@@ -1497,6 +1507,41 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
         iov_lists.push_back(std::move(iov_list));
     }
 
+    // INFINIA READ: unlike OBJ's putObj there is no external tool to pre-create the
+    // objects that a READ run reads, so every GET would fail with ENOENT. Pre-populate each
+    // thread's object with one full-size (max_block_size) WRITE through NIXL itself.
+    // Seeded objects are not cleaned up after the run (rmObj is a no-op for INFINIA); the
+    // per-run timestamped keys keep later runs from colliding.
+    if (XFERBENCH_BACKEND_INFINIA == xferBenchConfig::backend &&
+        xferBenchConfig::op_type == XFERBENCH_OP_READ && isInitiator()) {
+
+        nixl_xfer_dlist_t ld(seg_type);
+        nixl_xfer_dlist_t rd(OBJ_SEG);
+        size_t seed_obj_count = 0;
+
+        for (size_t list_idx = 0; list_idx < iov_lists.size(); list_idx++) {
+            const std::vector<xferBenchIOV> &objs = remote_regs_[list_idx].iovs();
+            iovListToNixlXferDlist(iov_lists[list_idx], ld);
+            iovListToNixlXferDlist(objs, rd);
+            seed_obj_count += objs.size();
+        }
+
+        std::cout << "INFINIA: pre-populating " << seed_obj_count << " object(s) of "
+                  << xferBenchConfig::max_block_size << " bytes for READ" << std::endl;
+
+        nixlXferReqH *req = nullptr;
+        CHECK_NIXL_ERROR(agent->createXferReq(NIXL_WRITE, ld, rd, getName(), req, &opt_args),
+                         "INFINIA pre-populate: createXferReq failed");
+        nixl_status_t st = agent->postXferReq(req);
+        while (st == NIXL_IN_PROG) {
+            st = agent->getXferStatus(req);
+        }
+        CHECK_NIXL_ERROR(st, "INFINIA pre-populate: write failed");
+        agent->releaseXferReq(req);
+
+        std::cout << "INFINIA: pre-populated " << seed_obj_count << " object(s)" << std::endl;
+    }
+
     if (xferBenchConfig::use_device_api && isTarget()) {
         completion_counter_iov = initCompletionCounterVram();
         if (!completion_counter_iov.has_value()) {
@@ -1685,6 +1730,23 @@ xferBenchNixlWorker::exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &l
     }
 
     if (xferBenchConfig::isStorageBackend()) {
+        // For object-storage backends (OBJ/AZURE/INFINIA), build a mapping from
+        // object key (metaInfo) to the devId that was used at registration
+        // time. This ensures that the transfer-time descriptors reuse the same
+        // devIds, so the NIXL core can match them to the registered regions
+        // (nixlMemSection::populate relies on devId + addr/len coverage).
+        std::vector<std::unordered_map<std::string, uint64_t>> obj_dev_maps;
+        if (xferBenchConfig::isObjStorageBackend()) {
+            obj_dev_maps.resize(remote_regs_.size());
+            for (size_t t = 0; t < remote_regs_.size(); ++t) {
+                for (const auto &reg_iov : remote_regs_[t].iovs()) {
+                    // metaInfo holds the object key; devId is the value used
+                    // when the OBJ_SEG was registered.
+                    obj_dev_maps[t].emplace(reg_iov.metaInfo, static_cast<uint64_t>(reg_iov.devId));
+                }
+            }
+        }
+
         size_t fd_idx = 0;
         uint64_t file_offset = 0;
         for (size_t list_idx = 0; list_idx < local_iovs.size(); list_idx++) {

@@ -791,6 +791,22 @@ RED_* environment variables or NIXL's common TOML configuration (NIXL_CONFIG_FIL
 See src/plugins/infinia/infinia_example.conf for a complete example.
 ```
 
+For READ runs, the initiator pre-populates each object with one
+`max_block_size` WRITE before the run starts, because unlike OBJ's putObj
+there is no external tool to create the objects. Reads therefore measure a
+warmed store, same as the OBJ backend's putObj. Pre-populated objects are
+not deleted after the run (rmObj is a no-op for INFINIA); keys are timestamped
+per run so runs do not collide, but cluster storage grows with each run and
+needs out-of-band cleanup.
+
+For QUERY runs, nixlbench writes one value of the current block size into
+each object before measuring, so `queryMem()` (a HEAD-style existence check
+on the INFINIA backend) reports hits on a warmed store; the QUERY table's
+B/W is block_size times the HEAD rate, not data throughput. Cleanup applies
+to every INFINIA run, not just READ: "Removing N objects" only deregisters
+the NIXL descriptors — INFINIA objects persist in RED (rmObj is a no-op,
+the plugin never issues an erase) and need out-of-band deletion.
+
 ### Configuration File
 
 The name of a config file can be specified using the `--config_file` command line parameter. The config file is in TOML format.

@@ -21,6 +21,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_map>
 
@@ -33,7 +34,7 @@
 
 // INFINIA plugin version information (single source of truth)
 inline constexpr const char *INFINIA_PLUGIN_NAME = "INFINIA";
-inline constexpr const char *INFINIA_PLUGIN_VERSION = "1.0.1";
+inline constexpr const char *INFINIA_PLUGIN_VERSION = "1.1.0";
 
 // INFINIA default configuration values
 inline constexpr const char *INFINIA_DEFAULT_CLUSTER = "cluster1";
@@ -44,6 +45,37 @@ inline constexpr int INFINIA_DEFAULT_STHREADS = 8;
 inline constexpr int INFINIA_DEFAULT_BUFFERS = 512;
 inline constexpr int INFINIA_DEFAULT_RING_ENTRIES = 512;
 inline constexpr const char *INFINIA_DEFAULT_COREMASK = "0x2";
+#ifdef HAVE_RED_ASYNC_2_6
+inline constexpr auto INFINIA_DEFAULT_BATCH_EXECUTION_MODE =
+    red_async::rae_batch_execution_mode_t::PER_OPERATION;
+#endif
+
+namespace nixl::infinia {
+#ifdef HAVE_RED_ASYNC_2_6
+enum class batchExecutionModeSource_t { DEFAULT, TOML, BACKEND_PARAM, REQUEST };
+
+struct batchExecutionModeResolution {
+    red_async::rae_batch_execution_mode_t mode;
+    batchExecutionModeSource_t source;
+    bool valid;
+};
+
+[[nodiscard]] batchExecutionModeResolution
+resolveBatchExecutionMode(red_async::rae_batch_execution_mode_t fallback,
+                          std::string_view toml_value = {},
+                          std::string_view backend_value = {},
+                          std::string_view request_value = {});
+#endif
+
+[[nodiscard]] nixl_status_t
+transferFailureStatus(nixl_xfer_op_t operation) noexcept;
+} // namespace nixl::infinia
+
+// Batch executor configuration defaults
+inline constexpr int INFINIA_DEFAULT_MAX_BATCH_SIZE = 64;
+inline constexpr int INFINIA_DEFAULT_MAX_CONCURRENT_BATCHES = 4;
+inline constexpr int INFINIA_DEFAULT_WORKER_THREADS = 0; // 0 = auto-detect
+inline constexpr bool INFINIA_DEFAULT_AUTO_TUNE = true;
 
 // RED Client Environment variable strings
 inline constexpr const char *RED_CLUSTER_ENV = "RED_CLUSTER";
@@ -52,7 +84,32 @@ inline constexpr const char *RED_DATASET_ENV = "RED_DATASET";
 
 // Forward declarations
 class nixlInfiniaBackendReqH;
-class nixlInfiniaMetadata;
+
+// Infinia metadata class to store key information
+class nixlInfiniaMetadata : public nixlBackendMD {
+public:
+    nixlInfiniaMetadata(nixl_mem_t nixl_mem, uint64_t dev_id, const std::string &obj_key)
+        : nixlBackendMD(true),
+          nixlMem(nixl_mem),
+          devId(dev_id),
+          objKey(obj_key),
+          buffer(nullptr),
+          length(0),
+          iomem_handle{},
+          dmabuf_fd(-1) {}
+
+    ~nixlInfiniaMetadata() = default;
+
+    nixl_mem_t nixlMem;
+    uint64_t devId;
+    std::string objKey;
+
+    // Pre-registered memory info
+    void *buffer; // Registered buffer address
+    size_t length; // Registered buffer length
+    red_iomem_hndl_t iomem_handle; // RED memory handle
+    int dmabuf_fd; // DMA-BUF file descriptor (CUDA GPU memory only)
+};
 
 /**
  * @brief Infinia backend engine implementation
@@ -72,11 +129,14 @@ private:
     uint32_t infinia_num_ring_entries_;
     std::string infinia_coremasks_;
     bool use_dmabuf_; // Enable/disable DMA-BUF for GPU memory (default: true)
+    bool key_metadata_; // OBJ keys may contain metadata information that the Infinia client
+                        // library consumes; it is not part of the object name (default: false)
     bool infinia_sthreads_set_;
     bool infinia_num_buffers_set_;
     bool infinia_num_ring_entries_set_;
     bool infinia_coremasks_set_;
     bool use_dmabuf_set_;
+    bool key_metadata_set_;
     bool batch_max_retries_set_;
     bool batch_size_set_;
     bool initialized_;
@@ -90,6 +150,9 @@ private:
 
     // Batch task configuration (passed to request handles)
     red_async::rae_batch_config_t batch_config_;
+#ifdef HAVE_RED_ASYNC_2_6
+    red_async::rae_batch_execution_mode_t batch_execution_mode_;
+#endif
 
     // Helper methods
     [[nodiscard]] bool
@@ -99,9 +162,11 @@ private:
                            const std::string &remote_agent) const;
 
 #ifdef HAVE_CUDA
+    // DMA-BUF registration helper for GPU memory
     [[nodiscard]] nixl_status_t
     registerGpuMemoryDmabuf(const nixlBlobDesc &mem, nixlInfiniaMetadata *metadata);
 
+    // DMA-BUF unregistration helper
     [[nodiscard]] nixl_status_t
     unregisterDmabuf(nixlInfiniaMetadata *metadata);
 #endif
@@ -177,32 +242,6 @@ public:
     loadLocalMD(nixlBackendMD *input, nixlBackendMD *&output) override;
 };
 
-// Infinia metadata class to store key information
-class nixlInfiniaMetadata : public nixlBackendMD {
-public:
-    nixlInfiniaMetadata(nixl_mem_t nixl_mem, uint64_t dev_id, const std::string &obj_key)
-        : nixlBackendMD(true),
-          nixlMem(nixl_mem),
-          devId(dev_id),
-          objKey(obj_key),
-          buffer(nullptr),
-          length(0),
-          iomem_handle{},
-          dmabuf_fd(-1) {}
-
-    ~nixlInfiniaMetadata() = default;
-
-    nixl_mem_t nixlMem;
-    uint64_t devId;
-    std::string objKey;
-
-    // Pre-registered memory info
-    void *buffer; // Registered buffer address
-    size_t length; // Registered buffer length
-    red_iomem_hndl_t iomem_handle; // RED memory handle
-    int dmabuf_fd; // DMA-BUF file descriptor (CUDA GPU memory only)
-};
-
 /**
  * @brief Request handle for Infinia backend operations
  *
@@ -226,6 +265,10 @@ private:
 
     // Batch task configuration
     red_async::rae_batch_config_t batch_config_;
+#ifdef HAVE_RED_ASYNC_2_6
+    // Captured by value in prepXfer(); reposts reuse it rather than re-reading opt_args.
+    red_async::rae_batch_execution_mode_t batch_execution_mode_;
+#endif
 
     // BatchTask for coroutine-based async execution
     red_async::BatchTask batch_task_;
@@ -237,6 +280,17 @@ private:
     std::vector<red_sg_list_t> sg_lists_; // Scatter-gather lists
 
 public:
+#ifdef HAVE_RED_ASYNC_2_6
+    nixlInfiniaBackendReqH(const nixl_xfer_op_t &operation,
+                           const nixl_meta_dlist_t &local,
+                           const nixl_meta_dlist_t &remote,
+                           const std::string &remote_agent,
+                           const nixl_opt_b_args_t *opt_args,
+                           const std::shared_ptr<InfiniaClient> &client,
+                           const red_async::rae_batch_config_t &batch_config,
+                           bool key_metadata,
+                           red_async::rae_batch_execution_mode_t batch_execution_mode);
+#else
     nixlInfiniaBackendReqH(const nixl_xfer_op_t &operation,
                            const nixl_meta_dlist_t &local,
                            const nixl_meta_dlist_t &remote,
@@ -244,6 +298,7 @@ public:
                            const nixl_opt_b_args_t *opt_args,
                            const std::shared_ptr<InfiniaClient> &client,
                            const red_async::rae_batch_config_t &batch_config);
+#endif
 
     ~nixlInfiniaBackendReqH() override;
 
