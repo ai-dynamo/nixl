@@ -56,6 +56,10 @@ ucx_impl_interface = declare_dependency(
     dependencies: ucx_backend_dependencies,
     include_directories: ucx_backend_includes)
 
+if not enabled_plugins.get('UCX')
+    subdir_done()
+endif
+
 if 'UCX' in static_plugins
     ucx_backend_lib = static_library('UCX',
                'ucx_plugin.cpp',
