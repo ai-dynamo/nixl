@@ -261,8 +261,7 @@ namespace {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
             for (;;) {
                 const auto status = agent_->getXferStatus(request, events);
-                if ((status != NIXL_IN_PROG && status != NIXL_IN_PROG_WITH_ERR) ||
-                    std::chrono::steady_clock::now() >= deadline) {
+                if (status != NIXL_IN_PROG || std::chrono::steady_clock::now() >= deadline) {
                     return status;
                 }
                 std::this_thread::yield();
@@ -1006,9 +1005,7 @@ namespace {
                     ASSERT_LT(event.index, sizes.size());
                     EXPECT_EQ(event.status, NIXL_SUCCESS);
                     EXPECT_EQ(sizes[event.index], 0u);
-                    const auto *compression =
-                        std::get_if<xferEntryEventDataCompression>(&event.data);
-                    ASSERT_NE(compression, nullptr);
+                    ASSERT_TRUE(event.bytes);
                     const auto frame =
                         std::span{wire}.subspan(event.index * pair_bytes, pair_bytes);
                     const auto first = readPhase(frame, 0, pair_bytes);
@@ -1018,9 +1015,9 @@ namespace {
                     const auto tail = readPhase(frame, tail_start, pair_bytes - first->plainBytes);
                     ASSERT_TRUE(tail);
                     ASSERT_EQ(first->plainBytes + tail->plainBytes, pair_bytes);
-                    EXPECT_EQ(compression->compressedSize, tail->end);
-                    EXPECT_LT(compression->compressedSize, pair_bytes);
-                    sizes[event.index] = compression->compressedSize;
+                    EXPECT_EQ(*event.bytes, tail->end);
+                    EXPECT_LT(*event.bytes, pair_bytes);
+                    sizes[event.index] = *event.bytes;
                 }
                 EXPECT_NE(sizes[0], sizes[1]);
                 EXPECT_GT(sizes[1], previous_second_size);
@@ -1068,14 +1065,14 @@ namespace {
             // table validation for the valid pair, which still cannot be complete.
             ASSERT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
             nixl_xfer_entry_events_t events{{7, NIXL_SUCCESS}};
-            ASSERT_EQ(agent_->getXferStatus(read, events), NIXL_IN_PROG_WITH_ERR);
+            ASSERT_EQ(agent_->getXferStatus(read, events), NIXL_IN_PROG);
             ASSERT_EQ(events.size(), flags & errors ? 2u : 1u);
             EXPECT_EQ(events.front().index, 7u);
             EXPECT_EQ(events.front().status, NIXL_SUCCESS);
             if (flags & errors) {
                 EXPECT_EQ(events.back().index, 0u);
                 EXPECT_EQ(events.back().status, NIXL_ERR_BACKEND);
-                EXPECT_TRUE(std::holds_alternative<std::monostate>(events.back().data));
+                EXPECT_FALSE(events.back().bytes);
             }
 
             events.clear();
@@ -1084,7 +1081,7 @@ namespace {
             if (flags & successes) {
                 EXPECT_EQ(events.front().index, 1u);
                 EXPECT_EQ(events.front().status, NIXL_SUCCESS);
-                EXPECT_TRUE(std::holds_alternative<std::monostate>(events.front().data));
+                EXPECT_FALSE(events.front().bytes);
             }
             EXPECT_EQ(agent_->getXferStatus(read, events), NIXL_ERR_BACKEND);
             EXPECT_EQ(events.size(), flags & successes ? 1u : 0u);
@@ -1120,7 +1117,7 @@ namespace {
             if (flags == errors) {
                 EXPECT_EQ(events.front().index, 0u);
                 EXPECT_EQ(events.front().status, NIXL_ERR_NOT_SUPPORTED);
-                EXPECT_TRUE(std::holds_alternative<std::monostate>(events.front().data));
+                EXPECT_FALSE(events.front().bytes);
             }
             expectBytes(1, guard_bytes, region_bytes, sentinel);
             ASSERT_NO_FATAL_FAILURE(release(write));
@@ -1145,13 +1142,13 @@ namespace {
         ASSERT_EQ(gate.enqueue(), cudaSuccess);
         ASSERT_EQ(agent_->postXferReq(write), NIXL_IN_PROG);
         nixl_xfer_entry_events_t events;
-        ASSERT_EQ(agent_->getXferStatus(write, events), NIXL_IN_PROG_WITH_ERR);
+        ASSERT_EQ(agent_->getXferStatus(write, events), NIXL_IN_PROG);
         ASSERT_TRUE(gate.closed());
         ASSERT_EQ(events.size(), 1u);
         EXPECT_EQ(events.front().index, 0u);
         EXPECT_EQ(events.front().status, NIXL_ERR_NOT_SUPPORTED);
-        EXPECT_TRUE(std::holds_alternative<std::monostate>(events.front().data));
-        EXPECT_EQ(agent_->getXferStatus(write, events), NIXL_IN_PROG_WITH_ERR);
+        EXPECT_FALSE(events.front().bytes);
+        EXPECT_EQ(agent_->getXferStatus(write, events), NIXL_IN_PROG);
         EXPECT_EQ(events.size(), 1u);
         gate.open();
 
@@ -1159,7 +1156,7 @@ namespace {
         ASSERT_EQ(events.size(), 2u);
         EXPECT_EQ(events.back().index, 1u);
         EXPECT_EQ(events.back().status, NIXL_SUCCESS);
-        EXPECT_TRUE(std::holds_alternative<xferEntryEventDataCompression>(events.back().data));
+        EXPECT_TRUE(events.back().bytes);
         EXPECT_EQ(agent_->getXferStatus(write, events), NIXL_ERR_NOT_SUPPORTED);
         EXPECT_EQ(events.size(), 2u);
         ASSERT_NO_FATAL_FAILURE(release(write));

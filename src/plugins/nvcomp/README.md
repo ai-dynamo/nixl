@@ -122,11 +122,11 @@ a different grouping than they were written, for example a subset of stored KV-c
 
 For native C++ descriptor tracking, set `opts.trackFlags` to select successes, errors, or
 both and poll with `getXferStatus(request, events)`. A successful WRITE event carries the
-measured encoded extent in `xferEntryEventDataCompression::compressedSize`. READ and error
+measured encoded extent in `nixl_xfer_entry_event_t::bytes`. READ and error
 events carry no encoded size. Native transfer telemetry counts descriptor bytes. Use the
 WRITE event for the encoded extent.
 
-`NIXL_IN_PROG_WITH_ERR` reports a partial error while some work remains. Continue polling to
+An error event can arrive while the request is still `NIXL_IN_PROG`. Continue polling to
 a terminal status before releasing the request or reusing its buffers. A valid nonzero
 `trackFlags` disables merging in native `makeXferReq()` and preserves the selected pair indices.
 Set `skipDescMerge` when you need independent frames on an untracked prepared request.

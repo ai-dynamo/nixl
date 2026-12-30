@@ -179,14 +179,9 @@ public:
         }
 
         const auto transfer_status = poll();
-        bool has_error = false;
         for (size_t index = 0; index < reported_.size(); ++index) {
             const auto result = read ? read->pairStatus(index) : writes[index]->status();
-            if (result == NIXL_IN_PROG) {
-                continue;
-            }
-            has_error |= result < 0;
-            if (reported_[index]) {
+            if (result == NIXL_IN_PROG || reported_[index]) {
                 continue;
             }
 
@@ -195,15 +190,14 @@ public:
             if (trackFlags_ & flag) {
                 nixl_xfer_entry_event_t event{index, result};
                 if (success && !read) {
-                    event.data = xferEntryEventDataCompression{writes[index]->encodedBytes()};
+                    event.bytes = writes[index]->encodedBytes();
                 }
                 events.push_back(event);
             }
             reported_[index] = true;
         }
 
-        return transfer_status == NIXL_IN_PROG && has_error ? NIXL_IN_PROG_WITH_ERR :
-                                                              transfer_status;
+        return transfer_status;
     }
 
     nixl_status_t
@@ -235,7 +229,8 @@ nixlNvcompEngine::nixlNvcompEngine(const nixlBackendInitParams *init_params)
 
 nixlNvcompEngine::nixlNvcompEngine(initConfig config)
     : nixlBackendEngine(config.backendParams(),
-                        nixl_backend_capability_t::LOCAL | nixl_backend_capability_t::TRANSFORM),
+                        nixl_backend_capability_t::LOCAL | nixl_backend_capability_t::TRANSFORM |
+                            nixl_backend_capability_t::XFER_EVENTS),
       ownedStream_(std::move(config.ownedStream)),
       codec_(config.stream) {}
 
