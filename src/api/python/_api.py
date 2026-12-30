@@ -848,6 +848,7 @@ class nixl_agent:
         trace: Optional[dict[str, str]] = None,
         *,
         custom_param: bytes = b"",
+        track_flags: int = 0,
     ) -> nixl_xfer_handle:
         """Prepare a transfer operation using prep_xfer_dlist handles.
 
@@ -867,6 +868,7 @@ class nixl_agent:
                 "traceparent" makes the request's span its child, in its trace, and its sampled flag decides whether the request is traced;
                 "baggage", up to 8192 printable ASCII characters, is recorded with the request's trace and carried to the peer. Other keys are ignored.
             custom_param: Opaque bytes passed to the selected backend at request creation.
+            track_flags: Bitmask selecting which per-entry transfer events to collect.
 
         Returns:
             Opaque handle for posting/checking transfer.
@@ -888,6 +890,7 @@ class nixl_agent:
             trace_context,
             trace_baggage,
             custom_param=custom_param,
+            track_flags=track_flags,
         )
 
         return nixl_xfer_handle(self, handle)
@@ -903,6 +906,7 @@ class nixl_agent:
         trace: Optional[dict[str, str]] = None,
         *,
         custom_param: bytes = b"",
+        track_flags: int = 0,
     ) -> nixl_xfer_handle:
         """Initialize a transfer operation. This is a combined API, to create a transfer request
         from two descriptor lists, where NIXL prepares the descriptor lists and then the transfer.
@@ -922,6 +926,7 @@ class nixl_agent:
                 "traceparent" makes the request's span its child, in its trace, and its sampled flag decides whether the request is traced;
                 "baggage", up to 8192 printable ASCII characters, is recorded with the request's trace and carried to the peer. Other keys are ignored.
             custom_param: Opaque bytes passed to the selected backend at request creation.
+            track_flags: Bitmask selecting which per-entry transfer events to collect.
 
         Returns:
             Opaque handle for posting/checking transfer.
@@ -941,6 +946,7 @@ class nixl_agent:
             trace_context,
             trace_baggage,
             custom_param=custom_param,
+            track_flags=track_flags,
         )
 
         return nixl_xfer_handle(self, handle)
@@ -1008,6 +1014,25 @@ class nixl_agent:
             return "PROC"
         else:
             return "ERR"
+
+    def get_xfer_status_with_events(
+        self,
+        handle: nixl_xfer_handle,
+        events: nixlBind.nixlXferEntryEvents,
+    ) -> int:
+        """
+        @brief Poll per-entry transfer status for requests created with track_flags.
+
+        Pass the same ``nixlXferEntryEvents`` instance on each poll to avoid per-call
+        allocations (append-only event list). Does not raise for in-progress statuses.
+
+        @param handle Transfer handle from make_prepped_xfer or initialize_xfer (must have been
+               created with non-zero track_flags).
+        @param events Container created once (e.g. ``nixlBind.nixlXferEntryEvents()``) and reused.
+        @return Raw status code (nixl_status_t), e.g. NIXL_SUCCESS, NIXL_IN_PROG,
+                or an error code.
+        """
+        return self.agent.getXferStatus(handle._handle, events)
 
     def get_xfer_telemetry(
         self, handle: nixl_xfer_handle

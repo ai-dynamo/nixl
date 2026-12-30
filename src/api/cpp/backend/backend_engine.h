@@ -338,5 +338,14 @@ class nixlBackendEngine {
                  const nixl_opt_b_args_t *opt_args = nullptr) const {
             return {notImplemented(nixl_backend_capability_t::PREP_RAW_DESCS, __func__)};
         }
+
+        /**
+         * Optional: append new (index, status) events and return overall status.
+         * Default returns NIXL_ERR_NOT_SUPPORTED. Track mode is stored in handle from prep/post.
+         */
+        virtual nixl_status_t
+        checkXferEvents(nixlBackendReqH *, nixl_xfer_entry_events_t &) const {
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
 };
 #endif
