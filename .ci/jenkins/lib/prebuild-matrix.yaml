@@ -4,11 +4,10 @@
 # that they find it ready instead of each building it. It is a cache: the jobs still
 # define their own images and build any that is missing, for example on a manual run.
 #
+# The steps compile NIXL into the test images that the GPU jobs run (build-test-image.sh).
+#
 # An image entry here must match the entry of the job that uses it (name, tag, file,
 # build_args): the jobs take whatever image has that name and tag.
-#
-# There are no steps yet, pipeline_start only prints the image tags. Other shared
-# artifacts can be built in steps here.
 
 ---
 job: nixl-ci-prebuild
@@ -27,6 +26,7 @@ kubernetes:
   namespace: nbu-swx-nixl
   limits: "{memory: 16Gi, cpu: 16000m}"
   requests: "{memory: 8Gi, cpu: 8000m}"
+  privileged: true
 
 empty_volumes:
   - {mountPath: /var/lib/containers/storage, memory: false}
@@ -45,11 +45,13 @@ env:
   CI_WHEEL_BASE_TAG: "CI_MANAGED"
   CI_NIXL_BASE_TAG: "CI_MANAGED"
   CI_NIXLBENCH_BASE_TAG: "CI_MANAGED"
+  CI_TEST_IMAGE_TAG: "CI_MANAGED"
 
 credentials:
   - credentialsId: 'svc-nixl-github-read-only-token'
     usernameVariable: 'NIXL_GITHUB_USER'
     passwordVariable: 'NIXL_GITHUB_TOKEN'
+  - {credentialsId: 'svc-nixl-il-artifactory-token', usernameVariable: 'REPO_USER', passwordVariable: 'REPO_PASS'}
 
 # github.com credential for the clones in the image builds ("ghconfig" build secret).
 pipeline_on_image_build:
@@ -149,10 +151,27 @@ runs_on_dockers:
 pipeline_start:
   run: |
     echo "Images in ${registry_host}${registry_path} are ready with these tags:"
-    env | grep -E '^CI_[A-Z_]+_TAG=' | sort
+    env | grep -E '^CI_[A-Z_]+_TAG=' | grep -v TEST_IMAGE | sort
 
 matrix:
   axes:
     arch:
       - x86_64
       - aarch64
+    test_image:
+      - nixl-ci-gpu
+      - nixl-ci-dl-gpu     # nixl-ci-dl-gpu, nixl-ci-gpu-vr
+      - nixl-ci-dl-gpu-ep  # nixl-ci-dl-gpu-ep, nixl-ci-gpu-vr-ep
+  exclude:
+    - {arch: 'x86_64', test_image: 'nixl-ci-dl-gpu.*'}
+    - {arch: 'aarch64', test_image: 'nixl-ci-gpu'}
+
+taskName: "${test_image}/${arch}/${axis_index}"
+
+steps:
+  - name: Compiling NIXL Docker Image
+    containerSelector: "{name: 'build_helper'}"
+    credentialsId:
+      - 'svc-nixl-il-artifactory-token'
+      - 'svc-nixl-github-read-only-token'
+    run: .ci/scripts/build-test-image.sh "$test_image"

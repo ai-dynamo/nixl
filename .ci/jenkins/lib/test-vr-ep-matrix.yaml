@@ -52,8 +52,6 @@ credentials:
 env:
   ARTIFACTORY_PATH: /sw-nbu-swx-nixl-docker-local/ci
   NIXL_INSTALL_DIR: /opt/nixl
-  NIXL_EP_PYTHON: /home/svc-nixl/vllm/.venv/bin/python
-  NIXL_BUILD_DIR: nixl_build
   SLURM_NODES: 1
   SLURM_PARTITION: vrnvl72
   SLURM_HEAD_NODE: dlcluster.nvidia.com
@@ -77,6 +75,7 @@ env:
   CI_BASE_TAG: "CI_MANAGED"
   CI_BUILD_HELPER_TAG: "CI_MANAGED"
   CI_SLURM_HELPER_TAG: "CI_MANAGED"
+  CI_TEST_IMAGE_TAG: "CI_MANAGED"
 
 empty_volumes:
   - {mountPath: /var/lib/containers/storage, memory: false}
@@ -138,35 +137,7 @@ steps:
       - 'svc-nixl-il-artifactory-token'
       - 'svc-nixl-github-read-only-token'
     parallel: false
-    run: |
-      set -x
-      # github.com credential for build.sh's clones, incl. meson's [wrap-git] subprojects ("ghconfig" build secret).
-      (. .ci/scripts/common.sh && write_github_gitconfig /tmp/ghconfig)
-      # Pass UCX_VERSION only when UCX_VER is set (e.g. nightly master);
-      # empty falls back to the Dockerfile ARG UCX_VERSION default so the
-      # per-branch default lives in one place.
-      UCX_ARG=""
-      if [ -n "${UCX_VER}" ]; then UCX_ARG="--build-arg UCX_VERSION=${UCX_VER}"; fi
-      export PR_IMAGE=${registry_host}${registry_path}/pr/${arch}/nixl-ci-gpu-vr-ep-test:${BUILD_NUMBER}
-      rm -rf /etc/containers/storage.conf && rm -f /usr/share/containers/storage.conf
-      set +x -v
-      podman build --network host --creds ${REPO_USER}:${REPO_PASS} \
-      ${UCX_ARG} \
-      --build-arg PRE_INSTALLED_ENV="true" \
-      --build-arg NIXL_INSTALL_DIR=${NIXL_INSTALL_DIR} \
-      --build-arg NIXL_BUILD_DIR=${NIXL_BUILD_DIR} \
-      --build-arg HAS_GPU=true \
-      --build-arg BUILD_NIXL_EP=true \
-      --build-arg NIXL_PYTHON=${NIXL_EP_PYTHON} \
-      --build-arg BASE_IMAGE=${registry_host}${registry_path}/${arch}/nixl-ci-dl-gpu-ep-base:${CI_BASE_TAG} \
-      --secret id=ghconfig,src=/tmp/ghconfig \
-      --tag ${PR_IMAGE} \
-      -f .ci/dockerfiles/Dockerfile.gpu-test .
-      for i in {1..6}; do
-          podman push --creds ${REPO_USER}:${REPO_PASS} ${PR_IMAGE} && break
-          [ "$i" = 6 ] && exit 1
-          sleep $((2 ** (i - 1)))
-      done
+    run: .ci/scripts/build-test-image.sh nixl-ci-dl-gpu-ep
 
   - name: Allocate VR EP Environment
     containerSelector: "{name: 'slurm_helper'}"
@@ -210,7 +181,7 @@ steps:
       testScript: "hostname; nvidia-smi -L || echo no-gpu-visible; df -h /"
       headNode: "${SLURM_HEAD_NODE}"
       headUser: "${SLURM_HEAD_USER}"
-      dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-gpu-vr-ep-test:${BUILD_NUMBER}"
+      dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-dl-gpu-ep-test:${CI_TEST_IMAGE_TAG}"
       credentialsId: "${SSH_CREDENTIALS_ID}"
       containerName: "nixl-ci-vr-ep-${BUILD_NUMBER}"
 
@@ -230,7 +201,7 @@ steps:
       testScript: "TRITON_PTXAS_BLACKWELL_PATH=/usr/local/cuda/bin/ptxas HF_ENDPOINT=${VLLM_HF_ENDPOINT} HF_HUB_DISABLE_XET=1 .gitlab/test_ep.sh ${NIXL_INSTALL_DIR}"
       headNode: "${SLURM_HEAD_NODE}"
       headUser: "${SLURM_HEAD_USER}"
-      dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-gpu-vr-ep-test:${BUILD_NUMBER}"
+      dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-dl-gpu-ep-test:${CI_TEST_IMAGE_TAG}"
       credentialsId: "${SSH_CREDENTIALS_ID}"
       containerName: "nixl-ci-vr-ep-${BUILD_NUMBER}"
 

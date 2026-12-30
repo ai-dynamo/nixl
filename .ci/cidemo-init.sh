@@ -48,8 +48,15 @@ for entry in "${IMAGE_TAGS[@]}"; do
     echo "$var=$tag"
 done
 
+# The PR test images are shared by the jobs that test the same commit. With a UCX
+# override (nightly) each job builds its own, because a branch like master moves.
+tag=$(git rev-parse --short=12 HEAD)
+if [ -n "${UCX_VER:-}" ]; then tag="${JOB_BASE_NAME}-${BUILD_NUMBER}"; fi
+sed -i "s/ CI_TEST_IMAGE_TAG: \"CI_MANAGED\"/ CI_TEST_IMAGE_TAG: \"$tag\"/" "${YAML_FILES[@]}"
+echo "CI_TEST_IMAGE_TAG=$tag"
+
 if grep -n ': "CI_MANAGED"' "${YAML_FILES[@]}"; then
-    echo "ERROR: the variables above are not listed in IMAGE_TAGS" >&2
+    echo "ERROR: no tag is set for the variables above" >&2
     exit 1
 fi
 

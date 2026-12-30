@@ -22,7 +22,7 @@ runs on-demand (`workflow_dispatch`, a PR comment, or a cron schedule).
 | [External Contributor](#external-contributor-external_contributoryaml) | GitHub Actions | `pull_request_target` (opened, fork only) | Yes (fork PRs only) |
 | [Blossom-CI](#blossom-ci-blossom-ciyml) | GitHub Actions | `pull_request_target` (opened/synchronize/reopened), `/build` PR comment, or `workflow_dispatch` | Yes — subject to `Authorization` |
 | `nixl-ci-dispatcher` → `non-gpu`, `gpu`, `cmx`, `dl-gpu`, `dl-gpu-ep`, `gpu-vr`, `gpu-vr-ep`, `build-wheel`, `test-sanitizers`, `build-container-pr` | Jenkins (dispatcher-triggered) | Fan-out from Blossom-CI `Job-trigger` | Yes — whenever Blossom-CI's `Job-trigger` runs; these 10 and `nixl-ci-prebuild` are the *only* Jenkins jobs in the PR CI path |
-| [`nixl-ci-prebuild`](#nixl-ci-prebuild-dispatcher-triggered) | Jenkins (dispatcher-triggered) | Started by `nixl-ci-dispatcher` before the 10 jobs above, or manual | Yes — whenever the dispatcher starts any of them |
+| [`nixl-ci-prebuild`](#nixl-ci-prebuild-dispatcher-triggered) | Jenkins (dispatcher-triggered) | Started by `nixl-ci-dispatcher` before the 10 jobs above, or manual | Yes — whenever the dispatcher starts more than one of them |
 | `nixl-ci-build-container` | Jenkins (standalone) | Triggered by `verification-launcher` (nightly ~22:00) or manual | No — never runs as part of PR CI |
 | `nixl-build-wheel` | Jenkins (standalone) | Triggered by `verification-launcher` (nightly) or `build-wheel-release-poller`, or manual | No — never runs as part of PR CI |
 | `nixl-verification-launcher` | Jenkins (standalone) | Cron: midnight (wheels) + 10 PM (containers) | No — never runs as part of PR CI |
@@ -186,7 +186,7 @@ anonymous clones with an HTTP 401, which git reports as `could not read Username
 ### `nixl-ci-dispatcher` (dispatcher-triggered)
 
 - **Trigger:** GitHub webhook payload forwarded by Blossom-CI's `Job-trigger` step (`OPERATION: START-CI-JOB`). Not a raw GitHub Actions event.
-- **What it does:** Runs `nixl-ci-prebuild` first, in its own `Prebuild` stage (not when the path filter selects no job), then fans out in parallel to ten downstream Jenkins jobs, waiting on all of them. On PR runs only the jobs selected by the [path filter](#path-filtering) for the PR's changed paths are started; the rest get a green "skipped" status under their own context. Manual runs (no PR number) always run all ten:
+- **What it does:** Runs `nixl-ci-prebuild` first, in its own `Prebuild` stage (only when the path filter selects more than one job), then fans out in parallel to ten downstream Jenkins jobs, waiting on all of them. On PR runs only the jobs selected by the [path filter](#path-filtering) for the PR's changed paths are started; the rest get a green "skipped" status under their own context. Manual runs (no PR number) always run all ten:
   - `nixl-ci-non-gpu` — `.ci/jenkins/lib/build-matrix.yaml`
   - `nixl-ci-gpu` — `.ci/jenkins/lib/test-matrix.yaml`
   - `nixl-ci-cmx` — `.ci/jenkins/lib/test-cmx-matrix.yaml` (DOCA_MEMOS smoke test against mocks, in the job container)
@@ -203,7 +203,8 @@ anonymous clones with an HTTP 401, which git reports as `could not read Username
 ### `nixl-ci-prebuild` (dispatcher-triggered)
 
 - **Trigger:** The dispatcher, before it starts the other jobs. Can also be run manually.
-- **What it does:** A cache step. `.ci/jenkins/lib/prebuild-matrix.yaml` lists the base and helper images of the ten PR jobs under `runs_on_dockers`, and ci-demo builds and pushes those the registry does not have, so an image several jobs use is built once per run. It has no steps yet, `pipeline_start` only prints the image tags; other shared artifacts can be added as steps.
+- **What it does:** A cache step. `.ci/jenkins/lib/prebuild-matrix.yaml` lists the base and helper images of the ten PR jobs under `runs_on_dockers`, and ci-demo builds and pushes those the registry does not have, so an image several jobs use is built once per run. `pipeline_start` prints the image tags.
+- **Test images:** its steps then compile NIXL into the images that the GPU jobs run, with `.ci/scripts/build-test-image.sh`: one for `nixl-ci-gpu`, one for `nixl-ci-dl-gpu` and `nixl-ci-gpu-vr`, and one for the two EP jobs. Each job calls the same script, which does nothing when the image of the commit exists and builds it otherwise.
 - **The jobs do not depend on it:** they keep their own image entries, and ci-demo builds any image that is missing. A manual run of a job works without it, and the dispatcher starts the jobs even if it failed. A failure turns the dispatcher's `Prebuild` stage red and fails the `nixl-ci-prebuild` status on the PR.
 - **Keep the entries in sync:** an image is identified by its name and tag only. When you change an image entry in a job's matrix YAML (for example a `build_args` version), make the same change in `prebuild-matrix.yaml`, otherwise the job runs on the image built from the old entry.
 
@@ -576,6 +577,11 @@ the last commit that touched any of the image's files (`IMAGE_TAGS` in the scrip
 | `CI_NIXL_BASE_TAG` | `contrib/Dockerfile`, `doca.env`, `contrib/gcp-rxdm-dxs/` |
 | `CI_NIXLBENCH_BASE_TAG` | `benchmark/nixlbench/contrib/Dockerfile`, `doca.env`, `contrib/gcp-rxdm-dxs/` |
 
+`CI_TEST_IMAGE_TAG`, the tag of the PR test images, is the commit being tested, so all
+jobs of a run share them. When `UCX_VER` is set (the nightly), it is the job name and
+build number instead, so each job builds its own image: a branch like `master` can move
+between two runs of the same commit.
+
 It patches the YAML files in the Jenkins workspace with `sed` before the matrix library
 reads them. No commit or push is made. The script fails if a listed file does not exist
 or if a placeholder is left.
@@ -751,9 +757,9 @@ same credential:
   `GIT_CONFIG_VALUE_0=/tmp/ghconfig`. Every git process the step starts, including
   meson's clones and their submodule fetches, inherits that, without changing
   `~/.gitconfig`; the variables carry only the file's path (git ≥ 2.31).
-- The image-build steps of `test-matrix.yaml`, `test-dl-matrix.yaml`,
-  `test-vr-matrix.yaml` and `test-dl-ep-matrix.yaml` build `Dockerfile.gpu-test` with
-  `podman build`. They bind the token, write `/tmp/ghconfig` and pass
+- The image-build steps of `prebuild-matrix.yaml` and the five GPU job matrices build
+  `Dockerfile.gpu-test` with `build-test-image.sh`. They bind the token, and the script
+  writes `/tmp/ghconfig` and passes
   `--secret id=ghconfig,src=/tmp/ghconfig`. `Dockerfile.gpu-test` mounts it at the
   default `/run/secrets/ghconfig` (`mode=0444`, for the non-root build user) on its
   `build.sh` `RUN` and points `build.sh` at it with the same `GIT_CONFIG_*` variables,
