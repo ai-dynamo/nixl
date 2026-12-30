@@ -168,7 +168,8 @@ public:
             const std::optional<EventHandle>& previous_event_before_epilogue,
             bool async_with_compute_stream,
             bool allocate_on_comm_stream,
-            bool use_expanded_layout) const;
+            bool use_expanded_layout,
+            const std::optional<torch::Tensor>& out) const;
 
     // The 2 MB unit of the workspace, the GPU buffer and `calculate_buffer_size`
     static constexpr int64_t kNumAlignmentBytes = 2097152;
@@ -202,7 +203,7 @@ private:
     BufferSizes buffer_sizes{};
     void* buffer_ptr;
     uint8_t* zero_copy_base = nullptr;
-    const int zero_copy_num_max_tokens;
+    const int token_capacity_per_rank;
 
     // Destructor settings
     bool explicitly_destroy;
@@ -213,6 +214,7 @@ private:
     void *workspace;
     void* host_workspace;
     torch::Tensor profile_storage;
+    torch::Tensor token_result_imm_completions;
 
     // CUDA streams
     at::cuda::CUDAStream comm_stream;
@@ -240,7 +242,7 @@ private:
     // Fixed number of participating main-kernel blocks for this buffer.
     const int num_launch_sms;
     // Adaptive kernels: device-side topology descriptor (+ host mirror)
-    torch::Tensor topology_tensor, rank_mapping_tensor;
+    torch::Tensor topology_tensor, rank_mapping_tensor, completion_usage_tensor;
     std::vector<int> committed_rank_maps;  // world-to-slot followed by slot-to-world
     topology::EPTopology topology_host;
 };
