@@ -13,7 +13,8 @@ enum class AFDRole { Attention, FFN };
 class AFDBuffer final : public BufferBase {
 public:
     AFDBuffer(const BufferConfig& config, AFDRole role, const std::string& dispatch_format,
-              int max_attention_ranks, int max_ffn_ranks);
+              int max_attention_ranks, int max_ffn_ranks, bool with_weights);
+    const bool with_weights;
     static int64_t get_buffer_size_hint(const BufferShape& shape, AFDRole role, const std::string& dispatch_format,
                                         int max_attention_ranks, int max_ffn_ranks);
     // Only activation commits a nonempty FFN roster.
@@ -27,7 +28,7 @@ public:
     dispatch_send(const torch::Tensor& x, const OptionalTensor& sf, const torch::Tensor& topk_idx,
                   const OptionalTensor& topk_weights, int bucket, bool do_expand, bool do_handle_copy,
                   const StreamOptions& streams) const;
-    DispatchOutput dispatch_recv(bool with_weights, bool do_cpu_sync, bool do_expand, int bucket,
+    DispatchOutput dispatch_recv(bool do_cpu_sync, bool do_expand, int bucket,
                                  int expert_alignment, const OptionalTensor& cumulative_local_expert_recv_stats,
                                  bool do_zero_padding, bool use_tma_aligned_col_major_sf, const StreamOptions& streams) const;
     OptionalEvent combine_send(const torch::Tensor& x, const torch::Tensor& src_metadata, const torch::Tensor& psum,
@@ -49,7 +50,7 @@ private:
     };
     const Options options;
 
-    AFDBuffer(const BufferConfig& config, Options options);
+    AFDBuffer(const BufferConfig& config, Options options, bool with_weights);
     static Options resolve_options(const BufferShape& shape, AFDRole role, const std::string& dispatch_format,
                                    int max_attention_ranks, int max_ffn_ranks);
     static Arena calculate_arena(BufferShape shape, const Options& options);

@@ -176,6 +176,7 @@ def run(rank, layout, fp8):
             assert token_bytes == max_bytes
         construction = {
             **options,
+            "with_weights": True,
             "num_experts_per_rank": EXPERTS_PER_FFN,
             "world_rank": rank,
             "store": cohort.store,
@@ -259,7 +260,6 @@ def run(rank, layout, fp8):
                 torch.testing.assert_close(result, expected, rtol=0, atol=0)
             else:
                 received = buf.dispatch_recv(
-                    with_weights=True,
                     do_expand=True,
                     expert_alignment=ALIGNMENT,
                     do_cpu_sync=do_cpu_sync,

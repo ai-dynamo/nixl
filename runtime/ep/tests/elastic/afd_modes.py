@@ -21,6 +21,19 @@ class AFDMode(NamedTuple):
     asynchronous: bool
     allocate: bool
 
+    @property
+    def weighted(self):
+        # Include a weighted handle copy with a producer event.
+        return self.copy != self.previous or self == AFDMode(
+            expand=False,
+            copy=True,
+            biases=0,
+            previous=True,
+            before_epilogue=False,
+            asynchronous=True,
+            allocate=True,
+        )
+
 
 def enumerate_afd_modes():
     flags = (False, True)
@@ -34,13 +47,14 @@ def check_afd_modes(buf, rank, workers, hidden, experts, fp8):
     device = torch.device("cuda", torch.cuda.current_device())
     producer = torch.cuda.Stream()
     source = rank not in workers
+    weighted = buf.with_weights
     # Two selections coalesce on the first FFN. The last gets one, others none.
     last = len(workers) * experts - 1
     ids = torch.tensor([[0, 1, last]], device=device, dtype=ep.topk_idx_t)
     original_ids = ids.clone()
     x = torch.full((1, hidden), rank + 1, dtype=torch.bfloat16, device=device)
     sf = torch.full((1, hidden // 128), 2.0, device=device)
-    weights = torch.tensor([[0.25, 0.5, 1.0]], device=device)
+    weights = torch.tensor([[0.25, 0.5, 1.0]], device=device) if weighted else None
     wire = torch.empty_like(x, dtype=torch.float8_e4m3fn if fp8 else torch.bfloat16)
     biases = (torch.empty_like(x), torch.full_like(x, -1))
     stats = torch.zeros(experts, device=device, dtype=torch.int32)
@@ -53,15 +67,6 @@ def check_afd_modes(buf, rank, workers, hidden, experts, fp8):
 
     def run_mode(mode):
         # Rotate receive options across the stream, handle and bias combinations.
-        weighted = mode.copy != mode.previous or mode == AFDMode(
-            expand=False,
-            copy=True,
-            biases=0,
-            previous=True,
-            before_epilogue=False,
-            asynchronous=True,
-            allocate=True,
-        )
         column_major = fp8 and (mode.asynchronous != mode.before_epilogue)
         padding = mode.expand and (mode.allocate != mode.copy)
         alignment = 4 if padding or mode.previous else 1
@@ -97,7 +102,7 @@ def check_afd_modes(buf, rank, workers, hidden, experts, fp8):
                 handle, event = buf.dispatch_send(
                     payload,
                     ids,
-                    weights if weighted else None,
+                    weights,
                     do_expand=mode.expand,
                     do_handle_copy=mode.copy,
                     **streams(),
@@ -120,7 +125,6 @@ def check_afd_modes(buf, rank, workers, hidden, experts, fp8):
                     ids.copy_(original_ids)
                 return result
             payload, local_ids, w, handle, event = buf.dispatch_recv(
-                with_weights=weighted,
                 do_cpu_sync=sync,
                 do_expand=mode.expand,
                 expert_alignment=alignment,
@@ -186,6 +190,8 @@ def check_afd_modes(buf, rank, workers, hidden, experts, fp8):
         graph.reset()
 
     for mode in enumerate_afd_modes():
+        if mode.weighted != weighted:
+            continue
         try:
             run_mode(mode)
         except AssertionError as exc:

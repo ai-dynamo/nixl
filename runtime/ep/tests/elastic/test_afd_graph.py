@@ -3,6 +3,7 @@
 """Replay a fixed ordinary-copy AFD decode graph with changing contents and routes."""
 
 import argparse
+from itertools import product
 from unittest import TestCase
 
 import torch
@@ -49,7 +50,7 @@ def run_case(buf, rank, fp8, expand, bucket):
             handle, _ = buf.dispatch_send(payload, ids, weights, **options)
             return buf.combine_recv(handle)[0]
         payload, local_ids, w, handle, _ = buf.dispatch_recv(
-            with_weights=True, do_cpu_sync=False, expert_alignment=alignment, **options
+            do_cpu_sync=False, expert_alignment=alignment, **options
         )
         row_capacity = bucket
         if expand:
@@ -150,7 +151,7 @@ def run(rank):
         buffer_cls, limits = ep.AFDAttentionBuffer, dict(max_ffn_ranks=2)
     else:
         buffer_cls, limits = ep.AFDFFNBuffer, dict(max_attention_ranks=1)
-    for fp8 in (False, True):
+    for fp8, weighted in product((False, True), repeat=2):
         buf = buffer_cls(
             **limits,
             store=cohort.store,
@@ -158,6 +159,7 @@ def run(rank):
             max_num_scaleout_ranks=1,
             max_num_scaleup_ranks=size,
             dispatch_format="fp8" if fp8 else "bf16",
+            with_weights=weighted,
             num_max_tokens_per_rank=CAPACITY,
             hidden=HIDDEN,
             num_topk=TOP_K,
@@ -168,8 +170,8 @@ def run(rank):
         cohort.barrier("connected")
         buf.set_active_ranks(list(cohort.world_ranks))
         cohort.barrier("roles configured")
-        for expand in (False, True):
-            for bucket in (1, CAPACITY):
+        if weighted:
+            for expand, bucket in product((False, True), (1, CAPACITY)):
                 run_case(buf, rank, fp8, expand, bucket)
         check_afd_modes(buf, rank, (0, 2), HIDDEN, EXPERTS_PER_FFN, fp8)
         torch.cuda.synchronize()

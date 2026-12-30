@@ -65,7 +65,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .value("FFN", AFDRole::FFN);
 
     py::class_<AFDBuffer, BufferBase>(m, "AFDBuffer")
-        .def(py::init<const BufferConfig&, AFDRole, const std::string&, int, int>())
+        .def(py::init<const BufferConfig&, AFDRole, const std::string&, int, int, bool>())
+        .def_readonly("with_weights", &AFDBuffer::with_weights)
         .def_static("get_buffer_size_hint", &AFDBuffer::get_buffer_size_hint)
         .def_property_readonly("is_activated", &AFDBuffer::is_activated)
         .def("get_afd_dispatch_channels", &AFDBuffer::get_afd_dispatch_channels)

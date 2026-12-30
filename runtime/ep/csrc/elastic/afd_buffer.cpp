@@ -66,11 +66,12 @@ int64_t AFDBuffer::get_buffer_size_hint(const BufferShape& shape, AFDRole role, 
 }
 
 AFDBuffer::AFDBuffer(const BufferConfig& config, AFDRole role, const std::string& dispatch_format,
-                     int max_attention_ranks, int max_ffn_ranks):
-    AFDBuffer(config, resolve_options(config.shape, role, dispatch_format, max_attention_ranks, max_ffn_ranks)) {}
+                     int max_attention_ranks, int max_ffn_ranks, bool with_weights):
+    AFDBuffer(config, resolve_options(config.shape, role, dispatch_format, max_attention_ranks, max_ffn_ranks), with_weights) {}
 
-AFDBuffer::AFDBuffer(const BufferConfig& config, Options options):
-    BufferBase(config, calculate_arena(config.shape, options).shared_bytes, workspace_bytes()), options(options) {
+AFDBuffer::AFDBuffer(const BufferConfig& config, Options options, bool with_weights):
+    BufferBase(config, calculate_arena(config.shape, options).shared_bytes, workspace_bytes()),
+    with_weights(with_weights), options(options) {
     auto initial = prepare_topology(topology::kModeDirect, 1u, {1});
     prepare_routing(initial, {}, {});
     finish_initialization(initial);
@@ -161,6 +162,9 @@ AFDBuffer::dispatch_send(const torch::Tensor& x, const OptionalTensor& sf, const
                          const OptionalTensor& topk_weights, int bucket, bool do_expand, bool do_handle_copy,
                          const StreamOptions& streams) const {
     require_role(AFDRole::Attention);
+    if (topk_weights.has_value() != with_weights)
+        throw std::invalid_argument(with_weights ? "AFD requires topk_weights when with_weights=True"
+                                                 : "AFD requires topk_weights=None when with_weights=False");
     const auto& layout = options.layout;
     if (x.scalar_type() != layout.dtype or x.dim() != 2 or x.size(1) != layout.cols)
         throw std::invalid_argument("AFD activations must match the configured dispatch format");
@@ -186,7 +190,7 @@ AFDBuffer::dispatch_send(const torch::Tensor& x, const OptionalTensor& sf, const
     return {std::move(std::get<4>(result)), std::move(std::get<5>(result))};
 }
 
-DispatchOutput AFDBuffer::dispatch_recv(bool with_weights, bool do_cpu_sync, bool do_expand, int bucket,
+DispatchOutput AFDBuffer::dispatch_recv(bool do_cpu_sync, bool do_expand, int bucket,
                                         int expert_alignment, const OptionalTensor& cumulative_local_expert_recv_stats,
                                         bool do_zero_padding, bool use_tma_aligned_col_major_sf, const StreamOptions& streams) const {
     require_role(AFDRole::FFN);

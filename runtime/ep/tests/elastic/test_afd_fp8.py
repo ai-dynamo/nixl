@@ -130,6 +130,7 @@ def run(rank):
         "max_num_scaleup_ranks": size,
         "store": cohort.store,
         "dispatch_format": "fp8",
+        "with_weights": True,
         "hidden": HIDDEN,
         "num_topk": TOPK,
         "num_experts_per_rank": EXPERTS_PER_FFN,
@@ -168,7 +169,6 @@ def run(rank):
             )
         else:
             (rows, scales), ids, weights, handle, _ = buf.dispatch_recv(
-                with_weights=True,
                 do_cpu_sync=do_cpu_sync,
                 num_max_tokens_per_rank=bucket,
                 expert_alignment=alignment,

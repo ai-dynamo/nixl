@@ -64,6 +64,7 @@ def check_exchange(buf, rank, attention, ffn, width, cpu_sync, device):
         handle, event = buf.dispatch_send(
             x,
             routes,
+            torch.ones_like(routes, dtype=torch.float32),
             async_with_compute_stream=not cpu_sync,
         )
         if not cpu_sync:
@@ -96,7 +97,6 @@ def check_exchange(buf, rank, attention, ffn, width, cpu_sync, device):
 
     stats = torch.zeros(EXPERTS_PER_FFN, dtype=torch.int32, device=device)
     received, ids, weights, handle, event = buf.dispatch_recv(
-        with_weights=True,
         do_cpu_sync=cpu_sync,
         expert_alignment=alignment,
         cumulative_local_expert_recv_stats=stats,
@@ -326,9 +326,11 @@ def main():
     # A buffer sized for several domains uses direct routing with a single active domain.
     local_ranks = tuple(range(rank // width * width, (rank // width + 1) * width))
     buf = (
-        ep.AFDAttentionBuffer(max_ffn_ranks=width - 1, **config)
+        ep.AFDAttentionBuffer(max_ffn_ranks=width - 1, **config, with_weights=True)
         if rank % width == 0
-        else ep.AFDFFNBuffer(max_attention_ranks=1, **config, deterministic=True)
+        else ep.AFDFFNBuffer(
+            max_attention_ranks=1, **config, with_weights=True, deterministic=True
+        )
     )
     buf.connect_ranks([peer for peer in local_ranks if peer != rank])
     dist.barrier(group=group)
@@ -397,10 +399,12 @@ def main():
         ffn = tuple(peer for peer in range(world) if peer not in attention)
         if rank in attention:
             limits = dict(max_ffn_ranks=len(ffn))
-            buf = ep.AFDAttentionBuffer(**limits, **config)
+            buf = ep.AFDAttentionBuffer(**limits, **config, with_weights=True)
         else:
             limits = dict(max_attention_ranks=len(attention))
-            buf = ep.AFDFFNBuffer(**limits, **config, deterministic=True)
+            buf = ep.AFDFFNBuffer(
+                **limits, **config, with_weights=True, deterministic=True
+            )
         assert buf.num_bytes == type(buf).get_buffer_size_hint(**limits, **sizing)
         buf.connect_ranks([peer for peer in range(world) if peer != rank])
         dist.barrier(group=group)

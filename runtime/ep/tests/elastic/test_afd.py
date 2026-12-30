@@ -310,6 +310,7 @@ def check_buffer_api():
     recv = inspect.signature(ep.AFDFFNBuffer.dispatch_recv)
     assert "expert_alignment" not in send.parameters
     assert "expert_alignment" in recv.parameters
+    assert "with_weights" not in recv.parameters
     assert issubclass(ep._C.ElasticBuffer, ep._C._BufferBase)
     assert issubclass(ep._C.AFDBuffer, ep._C._BufferBase)
     assert not hasattr(ep._C.ElasticBuffer, "get_afd_dispatch_channels")
@@ -386,6 +387,12 @@ def check_buffer_api():
         (ep.AFDFFNBuffer, dict(max_attention_ranks=1)),
     ):
         size = cls.get_buffer_size_hint
+        mode = inspect.signature(cls).parameters["with_weights"]
+        assert mode.kind is inspect.Parameter.KEYWORD_ONLY and mode.default is False
+        assert "with_weights" not in inspect.signature(size).parameters
+        for invalid in (0, 1, None, "False"):
+            with TestCase().assertRaisesRegex(TypeError, "with_weights"):
+                cls(**construction, **limit, with_weights=invalid)
         assert size(1, 2, 1, 2048, HIDDEN, TOPK) == size(
             **sizing, **limit, dispatch_format="bf16"
         )
@@ -401,19 +408,25 @@ def check_buffer_api():
 
 def check_connection_records():
     mapping = {0: 0, 1: 1}
-    attention = ("attention", "bf16", 192, 24)
-    ffn = ("ffn", "bf16", 192, 24)
+    attention = ("attention", "bf16", False, 192, 24)
+    ffn = ("ffn", "bf16", False, 192, 24)
+    weighted = ("ffn", "bf16", True, 192, 24)
+    for invalid in (("ffn", "bf16", 192, 24), ("ffn", "bf16", 0, 192, 24)):
+        with TestCase().assertRaisesRegex(ValueError, "Invalid AFD connection record"):
+            _validate_afd_records({0: attention, 1: invalid}, mapping, 1)
     with TestCase().assertRaisesRegex(ValueError, "both attention and FFN"):
         _validate_afd_records({0: attention, 1: attention}, mapping, 1)
     roles = {0: "attention", 1: "ffn"}
-    assert _validate_afd_records({0: attention, 1: ffn}, mapping, 1) == roles
-    for width in (1, 2):
+    for width in (1, 2):  # Hybrid and direct.
+        assert _validate_afd_records({0: attention, 1: ffn}, mapping, width) == roles
+        with TestCase().assertRaisesRegex(ValueError, "with_weights"):
+            _validate_afd_records({0: attention, 1: weighted}, mapping, width)
         with TestCase().assertRaisesRegex(ValueError, "same dispatch format"):
             _validate_afd_records(
-                {0: attention, 1: (ffn[0], "fp8", 192, 24)}, mapping, width
+                {0: attention, 1: (ffn[0], "fp8", *ffn[2:])}, mapping, width
             )
     for channels, sms in ((144, 24), (192, 32)):
-        records = {0: attention, 1: (*ffn[:2], channels, sms)}
+        records = {0: attention, 1: (*ffn[:3], channels, sms)}
         with TestCase().assertRaisesRegex(ValueError, "Incompatible hybrid AFD"):
             _validate_afd_records(records, mapping, 1)
         assert _validate_afd_records(records, mapping, 2) == roles
@@ -422,9 +435,7 @@ def check_connection_records():
 def check_native_receive_rejected(buf):
     streams = ep._C._StreamOptions(None, None, False, False)
     with TestCase().assertRaisesRegex(ValueError, "initialized AFD ffn"):
-        buf.runtime.dispatch_recv(
-            False, True, False, BUCKET, 1, None, False, False, streams
-        )
+        buf.runtime.dispatch_recv(True, False, BUCKET, 1, None, False, False, streams)
 
 
 def make_buffer(
@@ -433,6 +444,7 @@ def make_buffer(
     size,
     buffer_cls=ep.ElasticBuffer,
     *,
+    with_weights=False,
     reconnect_before_activation=False,
     **limits,
 ):
@@ -461,12 +473,30 @@ def make_buffer(
         assert not mixed.get_connected_ranks()
         mixed.destroy()
         cohort.barrier("mixed round rejected")
+    if buffer_cls is not ep.ElasticBuffer:
+        config["with_weights"] = with_weights
+    if reconnect_before_activation and buffer_cls is ep.AFDFFNBuffer:
+        config["with_weights"] = not with_weights
     buf = buffer_cls(**config, **limits)
+    if reconnect_before_activation:
+        with TestCase().assertRaisesRegex(ValueError, "with_weights"):
+            buf.connect_ranks(peers)
+        assert not buf.get_connected_ranks()
+        assert not buf.runtime.is_activated
+        # Retry on the same Attention buffer with a matching FFN.
+        if buffer_cls is ep.AFDFFNBuffer:
+            buf.destroy()
+            config["with_weights"] = with_weights
+            buf = buffer_cls(**config, **limits)
+        cohort.barrier("weight mismatch rejected")
     assert buf.num_bytes == buffer_cls.get_buffer_size_hint(**sizing, **limits)
     if buffer_cls is ep.ElasticBuffer:
         assert isinstance(buf.runtime, ep._C.ElasticBuffer)
     else:
         assert isinstance(buf.runtime, ep._C.AFDBuffer)
+        assert buf.with_weights is with_weights
+        with TestCase().assertRaises(AttributeError):
+            buf.with_weights = not with_weights
         assert not buf.runtime.is_activated
         with TestCase().assertRaises(AttributeError):
             buf.runtime.is_activated = True
@@ -545,6 +575,7 @@ def run(rank, layout, weighted):
         cohort,
         len(layout),
         buffer_cls,
+        with_weights=weighted,
         reconnect_before_activation=layout == "AF" and weighted,
         **limits,
     )
@@ -566,19 +597,25 @@ def run(rank, layout, weighted):
         with torch.cuda.stream(stream):
             if rank in attention:
                 x, ids, weights = inputs(rank, r, attention, ffn, weighted)
+                topk_weights = weights if weighted else None
                 if r == 1 and rank == attention[0]:
                     time.sleep(0.1)
+                if r in (0, 1):
+                    # Reject both empty and nonempty mismatches before a valid send.
+                    with TestCase().assertRaisesRegex(
+                        ValueError, "topk_weights.*with_weights"
+                    ):
+                        buf.dispatch_send(x, ids, None if weighted else weights)
                 if r == 0:
                     check_native_receive_rejected(buf)
                     with TestCase().assertRaisesRegex(ValueError, "bucket"):
-                        buf.dispatch_send(x, ids, num_max_tokens_per_rank=BUCKET + 1)
+                        buf.dispatch_send(
+                            x, ids, topk_weights, num_max_tokens_per_rank=BUCKET + 1
+                        )
                     with TestCase().assertRaises(ValueError):
-                        buf.dispatch_send(x.float(), ids)
+                        buf.dispatch_send(x.float(), ids, topk_weights)
                 handle, _ = buf.dispatch_send(
-                    x,
-                    ids,
-                    weights if weighted and r != 5 else None,
-                    num_max_tokens_per_rank=bucket,
+                    x, ids, topk_weights, num_max_tokens_per_rank=bucket
                 )
                 if r == 1 and layout == "AF" and weighted:
                     check_invalid_combine_outputs(buf, handle, x)
@@ -611,7 +648,6 @@ def run(rank, layout, weighted):
                 buf.deterministic = r in (3, 6, 7)
                 overlap = buf.deterministic and bounded
                 received, ids, weights, handle, event = buf.dispatch_recv(
-                    with_weights=weighted or r == 5,
                     do_cpu_sync=not bounded,
                     async_with_compute_stream=overlap,
                     num_max_tokens_per_rank=bucket,
@@ -633,7 +669,7 @@ def run(rank, layout, weighted):
                     received,
                     ids,
                     weights,
-                    weighted or r == 5,
+                    weighted,
                     bounded_bucket=bucket if bounded else None,
                     deterministic_handle=handle if buf.deterministic else None,
                 )

@@ -31,15 +31,17 @@ def _require_both_roles(roles):
 
 
 def _validate_afd_records(peers, mapping, max_positions):
-    if any(len(info) != 4 for info in peers.values()):
+    if any(len(info) != 5 or type(info[2]) is not bool for info in peers.values()):
         raise ValueError("Invalid AFD connection record")
     roles = {rank: _AFDRole(info[0]) for rank, info in peers.items()}
     _require_both_roles(roles)
     if len({info[1] for info in peers.values()}) != 1:
         raise ValueError("AFD endpoints must use the same dispatch format")
+    if len({info[2] for info in peers.values()}) != 1:
+        raise ValueError("AFD endpoints must use the same with_weights setting")
     # Only hybrid dispatch indexes the remote relay inbox by channel.
     if len({mapping[rank] // max_positions for rank in peers}) > 1:
-        layouts = {rank: info[2:] for rank, info in peers.items()}
+        layouts = {rank: info[3:] for rank, info in peers.items()}
         if len(set(layouts.values())) != 1:
             raise ValueError(
                 f"Incompatible hybrid AFD (dispatch channels, launch SMs) by rank: {layouts}"
@@ -52,8 +54,13 @@ class _AFDBufferBase(_BufferBase):
 
     _role: _AFDRole
 
-    def __init__(self, *, dispatch_format: str, max_peer_ranks: int, **kwargs):
+    def __init__(
+        self, *, dispatch_format: str, with_weights: bool, max_peer_ranks: int, **kwargs
+    ):
+        if type(with_weights) is not bool:
+            raise TypeError("with_weights must be a boolean")
         self._dispatch_format = dispatch_format
+        self._with_weights = with_weights
         self._max_peer_ranks = max_peer_ranks
         self._afd_roles: Dict[int, _AFDRole] = {}
         super().__init__(num_zero_copy_slots=0, **kwargs)
@@ -72,7 +79,14 @@ class _AFDBufferBase(_BufferBase):
             self.max_num_scaleout_ranks * self.max_num_scaleup_ranks,
             self._max_peer_ranks,
         )
-        return _C.AFDBuffer(config, role, self._dispatch_format, attention, ffn)
+        return _C.AFDBuffer(
+            config, role, self._dispatch_format, attention, ffn, self._with_weights
+        )
+
+    @property
+    def with_weights(self) -> bool:
+        """Whether all endpoints exchange routing weights on this buffer."""
+        return self.runtime.with_weights
 
     @classmethod
     def _get_afd_buffer_size_hint(
@@ -130,6 +144,7 @@ class _AFDBufferBase(_BufferBase):
             extra=(
                 self._role.value,
                 self._dispatch_format,
+                self.with_weights,
                 self._afd_dispatch_channels(),
                 self.num_launch_sms,
             ),
@@ -199,6 +214,7 @@ class AFDAttentionBuffer(_AFDBufferBase):
         *,
         store: dist.Store,
         dispatch_format: str = "bf16",
+        with_weights: bool = False,
         allow_multiple_reduction: bool = True,
         prefer_overlap_with_compute: bool = True,
         num_cpu_timeout_secs: int = 300,
@@ -211,6 +227,7 @@ class AFDAttentionBuffer(_AFDBufferBase):
 
         `max_ffn_ranks` limits the number of FFN destinations.
         The limit must be between 1 and the maximum world size minus one.
+        Set `with_weights=True` on all endpoints to send routing weights on every dispatch.
         Match the hidden size, top-k, expert slots per FFN, token capacity,
         dispatch format and reduction setting across all endpoints. Hidden size must
         be divisible by 256. Supported formats are bf16, fp8, fp8_ue8m0, fp8_unscaled
@@ -226,6 +243,7 @@ class AFDAttentionBuffer(_AFDBufferBase):
             num_topk=num_topk,
             store=store,
             dispatch_format=dispatch_format,
+            with_weights=with_weights,
             max_peer_ranks=max_ffn_ranks,
             deterministic=False,
             allow_multiple_reduction=allow_multiple_reduction,
@@ -289,7 +307,9 @@ class AFDAttentionBuffer(_AFDBufferBase):
                 configured AFD format. NVFP4 codes have shape `[num_tokens, hidden // 2]`.
             topk_idx: `[num_tokens, num_topk]` with `nixl.runtime.ep.topk_idx_t`. Expert IDs
                 follow ascending FFN world-rank order. Use `-1` for no selection.
-            topk_weights: optional `[num_tokens, num_topk]` routing weights with `torch.float`.
+            topk_weights: supply a `[num_tokens, num_topk]` tensor of `torch.float` routing
+                weights when the buffer uses `with_weights=True`, even for zero tokens.
+                Otherwise omit it or pass `None`.
             num_max_tokens_per_rank: common per-rank capacity for this dispatch (defaults to the constructor value).
             do_expand: for each token, use one row per selected expert (`True`) or one
                 per destination FFN rank (`False`). Match `dispatch_recv` on all FFN ranks.
@@ -397,6 +417,7 @@ class AFDFFNBuffer(_AFDBufferBase):
         *,
         store: dist.Store,
         dispatch_format: str = "bf16",
+        with_weights: bool = False,
         deterministic: bool = False,
         allow_multiple_reduction: bool = True,
         prefer_overlap_with_compute: bool = True,
@@ -410,6 +431,7 @@ class AFDFFNBuffer(_AFDBufferBase):
 
         `max_attention_ranks` limits the number of Attention senders.
         The limit must be between 1 and the maximum world size minus one.
+        Set `with_weights=True` on all endpoints to receive routing weights on every dispatch.
         Set `deterministic=True` to sort received tokens in eager execution.
         Match the hidden size, top-k, expert slots per FFN, token capacity,
         dispatch format and reduction setting across all endpoints. Hidden size must
@@ -426,6 +448,7 @@ class AFDFFNBuffer(_AFDBufferBase):
             num_topk=num_topk,
             store=store,
             dispatch_format=dispatch_format,
+            with_weights=with_weights,
             max_peer_ranks=max_attention_ranks,
             deterministic=deterministic,
             allow_multiple_reduction=allow_multiple_reduction,
@@ -470,7 +493,6 @@ class AFDFFNBuffer(_AFDBufferBase):
     def dispatch_recv(
         self,
         *,
-        with_weights=False,
         do_cpu_sync=True,
         do_expand=False,
         num_max_tokens_per_rank=None,
@@ -487,7 +509,6 @@ class AFDFFNBuffer(_AFDBufferBase):
         Receive compact or expert-major tokens on an FFN rank.
 
         Arguments:
-            with_weights: whether to receive routing weights.
             do_cpu_sync: whether to synchronize with the CPU to get exact received token counts.
             do_expand: for each token, use one row per selected local expert (`True`) or
                 one row on this FFN rank (`False`). Match `dispatch_send` on all Attention
@@ -510,7 +531,8 @@ class AFDFFNBuffer(_AFDBufferBase):
         Returns:
             recv_x: received rows in the configured format, paired with scales for scaled formats.
             recv_topk_idx: `[num_recv_tokens, num_topk]` local expert indices, or `None` for expanded output.
-            recv_topk_weights: optional routing weights, one per expanded row or per compact row and top-k slot.
+            recv_topk_weights: one weight per expanded row or per compact row and top-k slot
+                when the buffer uses `with_weights=True`, otherwise `None`.
             handle: the communication handle for `combine_send`.
             event: the event after executing the kernel (valid only if `async_with_compute_stream` is set).
         """
@@ -519,7 +541,6 @@ class AFDFFNBuffer(_AFDBufferBase):
             raise ValueError("expert_alignment must be positive")
         bucket = self._resolve_dispatch_bucket(num_max_tokens_per_rank)
         result = self.runtime.dispatch_recv(
-            with_weights,
             do_cpu_sync,
             do_expand,
             bucket,

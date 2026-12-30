@@ -818,11 +818,8 @@ adaptive_dispatch_impl(
                 // The destination rank uses the current extent; its NVLink peer is its position.
                 stored_dst_rank_idx = dst_expert_idx >= 0 ? dst_expert_idx / num_experts_per_rank : -1;
                 tma_buffer.get_topk_idx_ptr()[lane_idx] = dst_expert_idx;
-                if (topk_weights != nullptr) {
+                if (topk_weights != nullptr)
                     tma_buffer.get_topk_weights_ptr()[lane_idx] = __ldg(topk_weights + token_idx * kNumTopk + lane_idx);
-                } else if constexpr (kDirection == kSend) {
-                    tma_buffer.get_topk_weights_ptr()[lane_idx] = 1.0f;
-                }
                 if (copied_topk_idx != nullptr)
                     copied_topk_idx[token_idx * kNumTopk + lane_idx] = uncasted_dst_expert_idx;
             }
@@ -947,11 +944,8 @@ adaptive_dispatch_impl(
                 stored_dst_scaleout_rank_idx = dst_expert_idx >= 0 ?
                     dst_expert_idx / num_experts_per_scaleout : -1;
                 tma_buffer.get_topk_idx_ptr()[lane_idx] = dst_expert_idx;
-                if (topk_weights != nullptr) {
+                if (topk_weights != nullptr)
                     tma_buffer.get_topk_weights_ptr()[lane_idx] = __ldg(topk_weights + token_idx * kNumTopk + lane_idx);
-                } else if constexpr (kDirection == kSend) {
-                    tma_buffer.get_topk_weights_ptr()[lane_idx] = 1.0f;
-                }
                 if (copied_topk_idx != nullptr)
                     copied_topk_idx[token_idx * kNumTopk + lane_idx] = uncasted_dst_expert_idx;
             }

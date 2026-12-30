@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import os
+from itertools import product
 from pathlib import Path
 
 import torch
@@ -219,7 +220,6 @@ def run_case(buf, rank, fp8, device, group, empty_relay, expanded):
                 done.current_stream_wait()
             return result, handle
         payload, local_ids, weights, handle, _ = buf.dispatch_recv(
-            with_weights=True,
             do_cpu_sync=False,
             num_max_tokens_per_rank=BUCKET,
             do_expand=expanded,
@@ -381,7 +381,7 @@ def main():
     else:
         buffer_cls, limits = ep.AFDFFNBuffer, dict(max_attention_ranks=len(ATTENTION))
     for fp8 in (False, True):
-        for multiple in (False, True):
+        for multiple, weighted in product((False, True), repeat=2):
             buf = buffer_cls(
                 **limits,
                 world_rank=afd_rank,
@@ -389,6 +389,7 @@ def main():
                 max_num_scaleout_ranks=expected_topology[1],
                 max_num_scaleup_ranks=expected_topology[2],
                 dispatch_format="fp8" if fp8 else "bf16",
+                with_weights=weighted,
                 allow_multiple_reduction=multiple,
                 num_max_tokens_per_rank=CAPACITY,
                 hidden=HIDDEN,
@@ -404,8 +405,8 @@ def main():
                 mapping = buf.runtime.get_rank_mapping()
                 assert mapping[afd_rank] == rank, mapping
                 assert tuple(mapping[r] for r in WORKERS) == (4, 3, 7), mapping
-            for expanded in (False, True):
-                for empty in (False, True):
+            if weighted:
+                for expanded, empty in product((False, True), repeat=2):
                     key = f"fp8={fp8},multiple={multiple},expanded={expanded},empty_relay_and_delay={empty}"
                     records[key] = run_case(
                         buf, afd_rank, fp8, device, group, empty, expanded
@@ -416,7 +417,7 @@ def main():
             buf.destroy()
             if rank == 0:
                 print(
-                    f"AFD {args.mode} compact and expert-major replay {fp8=} {multiple=} passed",
+                    f"AFD {args.mode} compact and expert-major replay {fp8=} {multiple=} {weighted=} passed",
                     flush=True,
                 )
     all_records = [None] * world

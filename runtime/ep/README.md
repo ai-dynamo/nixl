@@ -131,7 +131,7 @@ and remove `use_fp8_dispatch`.
 
 Direct AFD serves Attention and FFN ranks within one NVLink domain. All ranks
 must agree on the hidden size, top-k, expert slots per FFN, dispatch format,
-reduction setting and maximum token capacity. Call `connect_ranks`
+weight mode, reduction setting and maximum token capacity. Call `connect_ranks`
 with every participating peer in the same round. `set_active_ranks` activates
 the connected role roster. For `E = num_experts_per_rank`, the AFD expert ID is
 `ffn_ordinal * E + local_expert_idx`, where FFNs are numbered in ascending
@@ -168,6 +168,21 @@ Attention ranks call `dispatch_send` with tokens and routes, then use its handle
 in `output, event = buffer.combine_recv(handle)`. FFN ranks call `dispatch_recv`,
 apply routing weights to their expert outputs, and return BF16 replies with `combine_send`.
 
+Set `with_weights` on both AFD constructors. Direct and hybrid `connect_ranks`
+reject mismatched settings before connecting peers. The mode stays fixed for
+the buffer's lifetime. It does not affect `get_buffer_size_hint()`.
+
+- With `with_weights=True`, pass a contiguous FP32 `topk_weights` tensor of
+  shape `[num_tokens, num_topk]` to every `dispatch_send`. An idle sender passes
+  an empty `[0, num_topk]` tensor. Supply explicit ones for unit weights.
+  `dispatch_recv()` returns the routing weights as its third result.
+- With the default `with_weights=False`, omit `topk_weights` or pass `None`.
+  The third result of `dispatch_recv()` is `None`.
+
+Missing or unexpected weights raise `ValueError` on Attention before dispatch
+launches. If you previously set `with_weights` on `dispatch_recv`, move it to
+both constructors.
+
 To reuse output storage, call `buffer.combine_recv(handle, out=destination)`.
 Supply a contiguous, 16-byte-aligned BF16 tensor on the same GPU as `handle.topk_idx`.
 Its shape is `[num_tokens, hidden]` in the original Attention token order, even for
@@ -191,8 +206,9 @@ Use the same token bucket on every endpoint in a round. It controls the transpor
 row stride, source token IDs, and receive allocation, and defaults to the
 configured capacity.
 
-Use the same `do_expand` value in `dispatch_send` and `dispatch_recv` for each
-exchange. Each rank saves its own setting in the dispatch handle. For example,
+Choose `do_expand` per exchange to match the FFN layout. Use the same value in
+`dispatch_send` and `dispatch_recv` on all ranks. Each rank saves its own
+setting in the dispatch handle. For example,
 with `allow_multiple_reduction=False`, a token routed to two experts on one FFN
 rank gets one subtotal in compact mode or two separate replies in expanded mode.
 If the FFN sends two replies and Attention expects one, Attention skips the
