@@ -52,6 +52,8 @@ In addition, `getSupportedMems()` indicates the memory types supported by the ba
 Set `TRANSFORM` in the engine's capability mask if its transfers change the data representation.
 NIXL only selects these engines when the caller provides an explicit backend hint.
 
+In-tree plugins that pass the request's [trace context](tracing.md#backend-phases) to the peer set `TRACE_CONTEXT`.
+
 Based on the `LOCAL`, `REMOTE` and `NOTIF` capabilities, the required methods to be implemented change. Note that a network backend must have the `REMOTE` and `NOTIF` capabilities, and preferably `LOCAL` as well, so another backend doesn't need to be involved for local transfers. For a storage backend, it should have `LOCAL`, and `NOTIF` is optional.
 
 ### Connection Management:
@@ -91,8 +93,17 @@ getPublicData and loadRemoteMD are required if the backend has the `REMOTE` capa
 ### Transfer Operations:
 
 * prepXfer(): Given a descriptor list on each side, read or write operation, and remote agent name (can be loopback to itself if supported), any preparation for a transfer can be performed here, generating a pointer nixlBackendReqH that is a base class to be inherited by the backend for storing state of transfer request.
+  With `PREP_RAW_DESCS`, `makeXferReq()` is zero-copy: the agent does not build the intermediate
+  descriptor lists. Instead, the backend receives a `nixlXferDescs` view of the prepared lists and
+  the selected indices. `nixlXferDescs::forEach()` gives it each merged descriptor pair once, and
+  the backend writes it straight into its own request representation, such as a scatter-gather list.
+  These requests have no descriptor lists, so `postXfer()` and `estimateXferCost()` receive empty
+  lists and use the handle. `createXferReq()` still builds the lists.
 * estimateXferCost: Given the same info as prepXfer, as well as the transfer request output from prepXfer, the backend can estimate the time of transfer, with noise margin and method of estimation. This is optional.
 * postXfer(): Posts a transfer request, meaning the backend should start the transfer. This call is asynchronous, meaning it should not wait to finish the transfer. If the transfer is really small, it’s fine to return DONE right after this call.
+  If the agent supplies a callback in `nixl_opt_b_args_t`, backends that advertise `COMPLETION`
+  call `callback->completed(status)` when the request completes. The backend may call it from any
+  thread, also inside `postXfer()`, and must not call it after the request is released.
 * checkXfer(): Checks the status of a transfer request.
 * releaseReqH(): Releases a transfer request handle, which should be an extension of the nixlBackendReqH. Core refuses release while `checkXfer()` reports `NIXL_IN_PROG`; release does not cancel transfers. A non-success return keeps the handle owned by the caller. Error-state cleanup remains the backend's responsibility; an error status alone does not prove that its operations have stopped.
 * cancelXfer(): Optional. A backend that can cancel reports the `XFER_CANCEL` capability and overrides cancelXfer(). cancelXfer() only initiates the cancellation. It does not block, poll or free the handle. It returns nothing. The backend logs its own errors. The handle stays in use until checkXfer() returns a terminal status. Cancellation does not change the meaning of the checkXfer() return codes. It only makes NIXL_ERR_CANCELED more likely: the transfer can still finish with NIXL_SUCCESS or another error. The default logs at debug level and does nothing. The agent calls cancelXfer() only if the backend reports `XFER_CANCEL`, and may call it repeatedly for the same handle.
@@ -202,7 +213,8 @@ overridden before passing it to `createBackend` in C++ or `create_backend` in Py
 | ---------- | ------- | ----------- |
 | `ucx_error_handling_mode` | `peer` | UCX endpoint error handling policy. `peer` requests peer failure reporting; `failover` (UCX 1.24 or newer) retries on another channel; `none` disables reporting. `failover` is used only when set explicitly, by this option or by `NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE`. It does not support SGL offload, so setting it disables SGL offload. |
 | `ucx_vram_memtype_hint` | `auto` | Controls how NIXL hints the UCX memory type during VRAM registration. Supported values are exactly: `auto`, `none`, `cuda`, `cuda-managed`, `rocm`, `ze-device`. |
-| `ucx_num_device_channels` | `4` | Number of UCX device API (GDA) channels, passed to UCX as `RC_GDA_NUM_CHANNELS` with UCX 1.21 or newer. Must be at least 1. |
+| `ucx_num_device_channels` | `""` | Number of UCX device API (GDA) channels, passed to UCX as `RC_GDA_NUM_CHANNELS` with UCX 1.21 or newer. An explicit count must be at least 1 and overrides the environment. An empty or omitted value defaults to 4 unless overridden by UCX configuration. |
+| `ucx_max_notif_per_channel` | `""` | Maximum number of outstanding GDA notifications per peer and channel, passed to UCX as `RC_GDA_MAX_NOTIF_PER_CHANNEL` with UCX 1.24 or newer. An explicit value overrides the environment. Zero disables notification reads. UCX rounds values from 2 through 16,384 up to a power of two. An empty or omitted value defaults to 0 unless overridden by UCX configuration. Hybrid EP supplies its calculated limit automatically. |
 | `device_api` | not set | `none` disables the device API for this backend: NIXL does not request `UCP_FEATURE_DEVICE`, so endpoints get no device lanes, and preparing a memory view fails with `NIXL_ERR_NOT_SUPPORTED`. It cannot be combined with `device_proxy=true`. No other value is supported yet. Not returned by `getPluginParams`. |
 
 The options are independent; you do not need to set one to use another.

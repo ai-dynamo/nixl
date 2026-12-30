@@ -130,8 +130,11 @@ parameters:
 - `NOTIF`: notifications.
 - `TRACE_CONTEXT`: carrying a request's trace context to the peer.
 - `XFER_CANCEL`: canceling an in-flight transfer with `cancel_xfer_handle()`.
+- `TRANSFORM` changes the data representation. Select the backend explicitly with `backends`.
 - `NOTIF_CALLBACK`: delivering received notifications to notification monitors.
 - `COMPLETION`: [waiting for transfers](#waiting-for-transfers) with a completion monitor.
+- `PREP_RAW_DESCS`: zero-copy `make_prepped_xfer()`. The backend builds the request directly
+  from the selected indices, and no intermediate descriptor lists are created.
 
 ```python
 agent.create_backend("POSIX")

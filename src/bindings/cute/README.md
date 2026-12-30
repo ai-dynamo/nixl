@@ -66,10 +66,11 @@ For a backend wheel, pass the same setup options to `python -m build --wheel`
 using `-Csetup-args=-D...`; the bitcode is included in its installation manifest.
 
 Select `--level thread|warp|block`, `--defer` and `--elements N` as needed.
-With `--defer`, the example polls once. If work is still pending, it calls
-`device.flush(remote, channel=..., level=...)` before continuing to poll.
-Flush waits on the GPU for prior work on that channel. It requires UCX direct
-mode built with `ucp_device_flush`. Older UCX builds and proxy mode return
+With `--defer`, the example submits each operation without a request, then calls
+`device.flush(remote, request, channel=..., level=...)` and polls `request`
+until completion.
+Flush posts an asynchronous flush of prior work on that channel. It requires UCX
+direct mode built with `ucp_device_flush`. Older UCX builds and proxy mode return
 `NIXL_ERR_NOT_SUPPORTED`. If the request is still pending and flush is
 unsupported, the example reports the error. Run without `--defer` on that stack.
 Polling alone cannot ring the doorbell for deferred GDA work.
