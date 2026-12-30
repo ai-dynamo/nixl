@@ -459,6 +459,12 @@ private:
     void
     updateAutoRegistersCudaByVa();
 
+    // Before init() has computed the flags, a rail keeps the dmabuf choice the topology makes
+    [[nodiscard]] bool
+    autoRegistersCudaByVa(size_t rail_idx) const {
+        return rail_idx < auto_registers_cuda_by_va_.size() && auto_registers_cuda_by_va_[rail_idx];
+    }
+
     // System runtime type (determined once at initialization)
     fi_hmem_iface runtime_;
 

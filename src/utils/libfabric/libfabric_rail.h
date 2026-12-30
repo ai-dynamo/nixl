@@ -462,7 +462,8 @@ public:
 
     /** Check if this rail copies CUDA memory through host bounce buffers.
      *  True when the EFA provider reports FI_HMEM_P2P_DISABLED for the endpoint, which it
-     *  does when its device cannot reach CUDA memory (no GPU P2P, e.g. g6). */
+     *  does when its device cannot reach CUDA memory (no GPU P2P, e.g. g6).
+     *  @return True if the rail copies CUDA memory through host bounce buffers. */
     [[nodiscard]] bool
     copiesCudaThroughHost() const {
         return cuda_copies_through_host_;
