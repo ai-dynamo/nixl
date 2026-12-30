@@ -157,6 +157,86 @@ def check_fused_parity(rank, cohort, attention, ffn, directional_result):
     fused.destroy()
 
 
+def check_counter_exchange(buf, rank, layout, hidden):
+    # Hit the last public expert, clear every route, then reuse the same counters.
+    experts = buf.num_experts_per_rank
+    ffn = [i for i, role in enumerate(layout) if role == "F"]
+    last_expert = len(ffn) * experts - 1
+    stats = torch.zeros(experts, dtype=torch.int32)
+    totals = torch.zeros_like(stats)
+    for expert in (last_expert, -1, 0, last_expert):
+        if layout[rank] == "A":
+            x = torch.full((BUCKET, hidden), rank + 1, dtype=torch.bfloat16)
+            ids = torch.full((BUCKET, 1), expert, dtype=ep.topk_idx_t)
+            handle, _ = buf.dispatch_send(x, ids)
+            result, _ = buf.combine_recv(handle)
+            assert torch.equal(result, x if expert >= 0 else torch.zeros_like(x))
+            continue
+
+        rows, local_ids, _, handle, _ = buf.dispatch_recv(
+            cumulative_local_expert_recv_stats=stats
+        )
+        buf.combine_send(rows, handle)
+        counts = torch.zeros_like(stats)
+        if expert >= 0 and rank == ffn[expert // experts]:
+            counts[expert % experts] = layout.count("A") * BUCKET
+            assert (local_ids == expert % experts).all()
+        totals += counts
+        assert len(rows) == counts.sum().item()
+        assert handle.num_recv_tokens_per_expert_list == counts.tolist()
+        assert torch.equal(handle.num_unaligned_recv_tokens_per_expert, counts)
+        assert torch.equal(handle.psum_num_recv_tokens_per_expert, counts.cumsum(0))
+        assert torch.equal(stats, totals)
+
+
+def check_counter_capacity(rank, cohort):
+    config = dict(
+        world_rank=rank,
+        store=cohort.store,
+        max_num_scaleout_ranks=1,
+        num_max_tokens_per_rank=BUCKET,
+        hidden=512,
+        num_topk=1,
+        explicitly_destroy=True,
+    )
+    # The declared 72 ranks would exceed the old 2,048-slot constructor limit.
+    options = dict(config, max_num_scaleup_ranks=72, num_experts_per_rank=32)
+    wide = (
+        ep.AFDAttentionBuffer(max_ffn_ranks=8, **options)
+        if rank % 2
+        else ep.AFDFFNBuffer(max_attention_ranks=64, **options)
+    )
+    wide.destroy()
+
+    # With four GPUs, 3 x 683 exceeds the limit by one in just one direction.
+    for layout, experts, error in (
+        ("FAAA", 682, None),
+        ("FAAA", 683, "AFD incoming expert"),
+        ("FFFA", 683, "AFD outgoing expert"),
+        ("FAFA", 1024, None),
+    ):
+        options = dict(
+            config, max_num_scaleup_ranks=len(layout), num_experts_per_rank=experts
+        )
+        buf = (
+            ep.AFDAttentionBuffer(max_ffn_ranks=layout.count("F"), **options)
+            if layout[rank] == "A"
+            else ep.AFDFFNBuffer(max_attention_ranks=layout.count("A"), **options)
+        )
+        buf.connect_ranks(list(cohort.peers))
+        cohort.barrier("counter peers connected")
+        if error:
+            with TestCase().assertRaisesRegex(RuntimeError, error):
+                buf.set_active_ranks(cohort.world_ranks)
+            assert not buf.runtime.is_activated
+        else:
+            buf.set_active_ranks(cohort.world_ranks)
+            check_counter_exchange(buf, rank, layout, config["hidden"])
+            buf.barrier(with_cpu_sync=True)
+        cohort.barrier("counter checks done")
+        buf.destroy()
+
+
 def check_buffer_api():
     assert not hasattr(ep, "AFDBuffer")
     assert not hasattr(ep, "AFDRole")
@@ -510,6 +590,7 @@ def run(rank, layout, weighted):
     buf.destroy()
     if layout == "FAFA":
         check_fused_parity(rank, cohort, attention, ffn, directional_result)
+        check_counter_capacity(rank, cohort)
     if rank == 0:
         print(f"AFD {layout} weighted={weighted} passed", flush=True)
 

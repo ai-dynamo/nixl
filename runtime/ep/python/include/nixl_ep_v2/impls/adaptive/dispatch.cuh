@@ -87,7 +87,8 @@ adaptive_dispatch_impl(
     const int num_ranks = num_scaleout_ranks * num_scaleup_ranks;
     const int num_active_scaleup_ranks = topo.num_active_scaleup_ranks();
     const int num_experts_per_rank = kNumExpertsPerRank;
-    const int num_experts = num_ranks * kNumExpertsPerRank;
+    // AFD counts public FFN slots. Token metadata still uses physical extent coordinates.
+    const int num_experts = (isAfd ? topo.num_ffn_ranks() : num_ranks) * kNumExpertsPerRank;
     const int num_experts_per_scaleout = num_scaleup_ranks * kNumExpertsPerRank;
     constexpr int num_channels = kNumChannelsPerSM * kNumLaunchSMs;
     const int num_max_tokens_per_channel = math::ceil_div(num_max_tokens_per_rank, num_channels);
@@ -113,7 +114,8 @@ adaptive_dispatch_impl(
     // The kernel uses a fixed space of dynamic shared memory (no static shared memory)
     // The notify region is sized for the compile-time maxima
     extern __shared__ __align__(ptx::kNumTMAAlignBytes) int8_t smem[];
-    constexpr int kNumSmemBytesForNotify = layout::get_num_notify_smem_bytes(kNumMaxRanks, kNumMaxRanks * kNumExpertsPerRank,
+    constexpr int kMaxExpertCounts = layout::WorkspaceLayout::expert_capacity(kNumMaxRanks, kNumExpertsPerRank);
+    constexpr int kNumSmemBytesForNotify = layout::get_num_notify_smem_bytes(kNumMaxRanks, kMaxExpertCounts,
         kNumNotifyThreads, kNumMaxScaleoutRanks > 1 ? num_channels * kNumMaxScaleoutRanks : 0);
     EP_STATIC_ASSERT(kNumSmemBytesForNotify % ptx::kNumTMAAlignBytes == 0, "Invalid TMA alignment");
 
@@ -279,16 +281,17 @@ adaptive_dispatch_impl(
         auto rank_count = reinterpret_cast<int*>(smem);
         auto expert_count = rank_count + num_ranks;
         for (int i = sm_idx * num_count_warps + warp_idx; i < num_tokens; i += num_count_warps * kNumLaunchSMs) {
-            const auto dst_expert_idx = lane_idx < kNumTopk ?
-                topology::world_expert_to_extent<kNumMaxScaleupRanks, kNumExpertsPerRank, kDirection == kSend>(
-                    topo, static_cast<int>(__ldg(topk_idx + i * kNumTopk + lane_idx))) : -1;
-            if (dst_expert_idx >= 0)
-                atomicAdd_block(expert_count + dst_expert_idx, 1);
-            const auto dst_rank_idx = dst_expert_idx >= 0 ? dst_expert_idx / num_experts_per_rank : -1;
+            const int expert = lane_idx < kNumTopk ? static_cast<int>(__ldg(topk_idx + i * kNumTopk + lane_idx)) : -1;
+            const int count_idx = isAfd ? (expert < num_experts ? expert : -1) :
+                topology::world_expert_to_extent<kNumMaxScaleupRanks, kNumExpertsPerRank>(topo, expert);
+            if (count_idx >= 0)
+                atomicAdd_block(expert_count + count_idx, 1);
+            const int owner = count_idx >= 0 ? count_idx / num_experts_per_rank : -1;
+            const int dst_rank_idx = isAfd ? topology::ffn_extent_rank(topo, owner) : owner;
             if (ptx::deduplicate(dst_rank_idx, lane_idx) and dst_rank_idx >= 0)
                 atomicAdd_block(rank_count + dst_rank_idx, 1);
             if (not is_direct) {
-                const auto domain_mask = ptx::reduce_or(dst_expert_idx >= 0 ? (1u << (dst_expert_idx / num_experts_per_scaleout)) : 0u);
+                const auto domain_mask = ptx::reduce_or(dst_rank_idx >= 0 ? (1u << (dst_rank_idx / num_scaleup_ranks)) : 0u);
                 if ((domain_mask >> lane_idx) & 1)
                     atomicAdd_block(expert_count + num_experts + (i % num_channels) * num_scaleout_ranks + lane_idx, 1);
             }
@@ -299,44 +302,62 @@ adaptive_dispatch_impl(
     if (warp_idx < kNumNotifyWarps) {
         // Assign shared memory
         constexpr int kNumRankExpertElems = layout::get_num_notify_smem_bytes(
-            kNumMaxRanks, kNumMaxRanks * kNumExpertsPerRank, kNumNotifyThreads, 0) / sizeof(int);
+            kNumMaxRanks, kMaxExpertCounts, kNumNotifyThreads, 0) / sizeof(int);
         const int num_reduction_entries = num_ranks + num_experts + (is_direct ? 0 : num_channels * num_scaleout_ranks);
         const auto rank_expert_count = math::advance_ptr<int>(smem, 0);
-
-        // Clean initial counts
-        // NOTES: if you want to change the order of different warp roles, please take care of the `thread_idx`
         int *rank_count = rank_expert_count, *expert_count = rank_expert_count + num_ranks;
-        #pragma unroll
-        for (int i = 0; i < kNumRankExpertElems / kNumNotifyThreads; ++ i)
-            rank_expert_count[i * kNumNotifyThreads + thread_idx] = 0;
-        if (not is_direct)
-            for (int i = kNumRankExpertElems + thread_idx; i < num_reduction_entries; i += kNumNotifyThreads)
-                rank_expert_count[i] = 0;
-        // Zero-copy sends need the counts first, so data warps help; fallback keeps count/send overlap.
-        if (use_zero_copy)
-            ptx::cta_barrier<kNumThreads>(kCountBarrierIndex);
-        else
-            ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
-        count_tokens(use_zero_copy ? kNumThreads / 32 : kNumNotifyWarps);
-        if (use_zero_copy)
-            ptx::cta_barrier<kNumThreads>(kCountBarrierIndex);
-        else
-            ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
 
-        EP_PROFILE_STAMP(ctx.local_base, DispatchCountLocal);
-
-        // The launcher selects this specialization only when block 0 counts every local token.
+        // Only the direct specialization can keep all counts in block 0's shared memory.
         const bool counts_are_local = kEnableBlockLocalCounts and is_direct;
-        const bool publish_counts = not is_direct or kDirection != kRecv;
-        if (publish_counts and not counts_are_local) {
-            for (int i = thread_idx; i < num_reduction_entries; i += kNumNotifyThreads) {
-                const int64_t counter = (1ll << 32ll) | rank_expert_count[i];
-                ptx::red_add(workspace_layout.get_notify_reduction_workspace_ptr() + i, counter);
+        if constexpr (kDirection != kRecv) {
+            if constexpr (kDirection == kSend) {
+                for (int i = thread_idx; i < num_reduction_entries; i += kNumNotifyThreads)
+                    rank_expert_count[i] = 0;
+            } else {
+                #pragma unroll
+                for (int i = 0; i < kNumRankExpertElems / kNumNotifyThreads; ++ i)
+                    rank_expert_count[i * kNumNotifyThreads + thread_idx] = 0;
+                if (not is_direct)
+                    for (int i = kNumRankExpertElems + thread_idx; i < num_reduction_entries; i += kNumNotifyThreads)
+                        rank_expert_count[i] = 0;
+            }
+            // Zero-copy sends need the counts first, so data warps help; fallback keeps count/send overlap.
+            if (use_zero_copy)
+                ptx::cta_barrier<kNumThreads>(kCountBarrierIndex);
+            else
+                ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
+            count_tokens(use_zero_copy ? kNumThreads / 32 : kNumNotifyWarps);
+            if (use_zero_copy)
+                ptx::cta_barrier<kNumThreads>(kCountBarrierIndex);
+            else
+                ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
+
+            EP_PROFILE_STAMP(ctx.local_base, DispatchCountLocal);
+
+            if (not counts_are_local) {
+                for (int i = thread_idx; i < num_reduction_entries; i += kNumNotifyThreads) {
+                    const int64_t counter = (1ll << 32ll) | rank_expert_count[i];
+                    ptx::red_add(workspace_layout.get_notify_reduction_workspace_ptr() + i, counter);
+                }
             }
         }
 
+        if (isAfd and not is_direct and sm_idx == 0) {
+            // Physical rows include Attention positions and holes. FFNs originate no tokens, so
+            // their entire row is ready. Senders must leave channel words pending for forwarders.
+            const int words = num_experts_per_scaleout + (kDirection == kRecv ? num_scaleup_ranks + num_channels : 0);
+            for (int d = 0; d < num_scaleout_ranks; ++ d) {
+                if (not topo.is_scaleout_active(d))
+                    continue;
+                for (int i = thread_idx; i < words; i += kNumNotifyThreads)
+                    ptx::st_relaxed_sys(scaleout_count_ptr(d, i), math::encode_decode_positive(0));
+            }
+            // Complete initialization before scattering FFN counts or exchanging the zero rows.
+            ptx::cta_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
+        }
+
         // Do the remaining work by SM 0
-        if (sm_idx == 0 and publish_counts) {
+        if (sm_idx == 0 and kDirection != kRecv) {
             for (int i = thread_idx; i < num_reduction_entries; i += kNumNotifyThreads) {
                 if (counts_are_local) {
                     rank_expert_count[i] = math::encode_decode_positive<int>(rank_expert_count[i]);
@@ -354,8 +375,11 @@ adaptive_dispatch_impl(
                             if (i < num_ranks) {
                                 *scaleout_count_ptr(i / num_scaleup_ranks, num_experts_per_scaleout + i % num_scaleup_ranks) = encoded;
                             } else if (i < num_ranks + num_experts) {
-                                const int expert = i - num_ranks;
-                                *scaleout_count_ptr(expert / num_experts_per_scaleout, expert % num_experts_per_scaleout) = encoded;
+                                const int expert = isAfd ?
+                                    topology::world_expert_to_extent<kNumMaxScaleupRanks, kNumExpertsPerRank, true>(topo, i - num_ranks) :
+                                    i - num_ranks;
+                                if (expert >= 0)
+                                    *scaleout_count_ptr(expert / num_experts_per_scaleout, expert % num_experts_per_scaleout) = encoded;
                             } else {
                                 const int slot = i - num_ranks - num_experts;
                                 ptx::st_relaxed_sys(scaleout_count_ptr(slot % num_scaleout_ranks,
@@ -386,9 +410,8 @@ adaptive_dispatch_impl(
                 // Direct mode uses a single-stage exchange over the flat NVLink team. Every
                 // rank writes its (encoded) per-rank and per-expert counts into its own slots of every peer,
                 // waits for all peers' slots, and reduces the expert counts locally. No release atomics.
-                // Rank counts travel in position space (the slot is the writer's position; the value is the count
-                // destined to our domain's rank at position `i`), expert counts in global space (the slot is the
-                // writer's rank index times the slots per rank plus the expert): the one active domain need not be domain 0
+                // Rank counts use physical positions. For expert counts AFD uses one row per
+                // Attention sender, while regular EP uses the writer's full extent rank.
                 // Zero copy allgathers rank counts; adjacent lanes write adjacent columns of a peer's row.
                 if (use_zero_copy) {
                     for (int i = thread_idx; i < num_scaleup_ranks * num_scaleup_ranks; i += kNumNotifyThreads) {
@@ -414,12 +437,14 @@ adaptive_dispatch_impl(
                 __syncwarp();
 
                 const auto acquire_expert_count_destination = [&](int i) -> std::pair<int64_t*, int> {
-                    const int dst_rank = i / num_experts_per_rank;
-                    if (not topology::is_rank_active<kNumMaxScaleupRanks>(topo, dst_rank))
+                    const int owner = i / num_experts_per_rank;
+                    const int dst_rank = isAfd ? topology::ffn_extent_rank(topo, owner) : owner;
+                    if (dst_rank < 0 or not topology::is_rank_active<kNumMaxScaleupRanks>(topo, dst_rank))
                         return {nullptr, -1};
                     const int dst_pos = position_of(dst_rank);
                     acquire_ready(dst_pos);
-                    const int idx = num_experts_per_rank * rank_idx + i % num_experts_per_rank;
+                    const int source = isAfd ? topo.afd_role_index() : rank_idx;
+                    const int idx = num_experts_per_rank * source + i % num_experts_per_rank;
                     auto* dst = workspace_layout.get_scaleup_expert_count_ptr<false>() + idx;
                     return {dst, topology::scaleup_peer<kNumMaxScaleupRanks>(topo, dst_pos)};
                 };
@@ -481,16 +506,17 @@ adaptive_dispatch_impl(
                         num_unaligned_recv_tokens_per_expert[i] = 0;
                     return;
                 }
-                // Wait for rank and expert count: `num_scaleup_ranks` rank slots (writer = position `i`), then the
-                // `num_experts` expert slots (writer = the rank index owning expert `i - num_scaleup_ranks`)
+                // The direct FFN's peer mask contains just the Attention sources. All of their
+                // compact rows are live, even when there are holes in the physical position mask.
+                const int count_sources = isAfd ? num_active_scaleup_ranks : num_ranks;
                 const auto start_clock = clock64();
-                for (int i = thread_idx; i < num_scaleup_ranks + num_experts; i += kNumNotifyThreads) {
+                for (int i = thread_idx; i < num_scaleup_ranks + count_sources * num_experts_per_rank; i += kNumNotifyThreads) {
                     const bool is_rank_slot = i < num_scaleup_ranks;
                     const int expert_slot = i - num_scaleup_ranks;
                     if (use_zero_copy and is_rank_slot and topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, i))
                         continue;
                     const bool active = is_rank_slot ? topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, i)
-                                                     : topology::is_rank_active<kNumMaxScaleupRanks>(topo, expert_slot / num_experts_per_rank);
+                                                     : isAfd or topology::is_rank_active<kNumMaxScaleupRanks>(topo, expert_slot / num_experts_per_rank);
                     int* smem_dst = is_rank_slot ? rank_count + i : expert_count + expert_slot;
                     if (not active) {
                         *smem_dst = 0;
@@ -520,7 +546,7 @@ adaptive_dispatch_impl(
                 // Reduce expert count and add stats
                 for (int i = thread_idx; i < num_experts_per_rank; i += kNumNotifyThreads) {
                     int sum = 0;
-                    for (int j = 0; j < num_ranks; ++ j)
+                    for (int j = 0; j < count_sources; ++ j)
                         sum += expert_count[j * num_experts_per_rank + i];
 
                     // Write unaligned count before aligning

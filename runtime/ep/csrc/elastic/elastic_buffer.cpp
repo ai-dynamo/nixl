@@ -11,11 +11,20 @@
 
 namespace nixl::runtime::ep::elastic {
 
+static const BufferConfig& validate_expert_capacity(const BufferConfig& config) {
+    // Regular EP can activate any declared rank, including currently inactive ones.
+    const auto& shape = config.shape;
+    const int64_t ranks = int64_t{shape.max_num_scaleout_ranks} * shape.max_num_scaleup_ranks;
+    EP_HOST_ASSERT(ranks * config.num_experts_per_rank <= layout::WorkspaceLayout::kNumMaxExperts and
+                   "The declared maximum world's physical expert slots exceed workspace capacity");
+    return config;
+}
+
 ElasticBuffer::ElasticBuffer(const BufferConfig& config, bool use_fp8_dispatch, int num_zero_copy_slots):
     ElasticBuffer(config, use_fp8_dispatch, calculate_allocation(config.shape, use_fp8_dispatch, num_zero_copy_slots)) {}
 
 ElasticBuffer::ElasticBuffer(const BufferConfig& config, bool use_fp8_dispatch, Allocation allocation):
-    BufferBase(config, allocation.total_bytes(), 0), use_fp8_dispatch(use_fp8_dispatch), allocation(allocation) {
+    BufferBase(validate_expert_capacity(config), allocation.total_bytes(), 0), use_fp8_dispatch(use_fp8_dispatch), allocation(allocation) {
     auto initial = prepare_topology(topology::kModeDirect, 1u, {1});
     prepare_routing(initial);
     finish_initialization(initial);

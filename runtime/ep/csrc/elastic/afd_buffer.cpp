@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <nixl_ep_v2/common/layout.cuh>
 #include <nixl_ep_v2/common/math.cuh>
 
 namespace nixl::runtime::ep::elastic {
@@ -97,12 +98,21 @@ void AFDBuffer::prepare_routing(topology::EPTopology& next, const std::vector<in
     next.role_index = -1;
     const bool attention = options.role == AFDRole::Attention;
     const bool direct = next.mode == topology::kModeDirect;
+    const int slots = config.num_experts_per_rank;
+    EP_HOST_ASSERT(next.num_ffn_ranks() * slots <= layout::WorkspaceLayout::kNumMaxExperts and
+                   "AFD outgoing expert counts exceed workspace capacity");
     if (direct) {
+        EP_HOST_ASSERT(static_cast<int>(attention_ranks.size()) * slots <= layout::WorkspaceLayout::kNumMaxExperts and
+                       "AFD incoming expert counts exceed direct workspace capacity");
         // Bootstrap and retirement before activation have no role roster.
         const auto& local = attention ? attention_ranks : ffn_ranks;
         const auto self = std::find(local.begin(), local.end(), config.world_rank);
         if (self != local.end())
             next.role_index = static_cast<int>(self - local.begin());
+    } else {
+        // Hybrid count rows retain one slice per physical scale-up position, including Attention and holes.
+        EP_HOST_ASSERT(next.num_scaleup_ranks * slots <= layout::WorkspaceLayout::kNumMaxExperts and
+                       "AFD hybrid expert counts exceed per-domain workspace capacity");
     }
     const auto& peers = attention ? ffn_ranks : attention_ranks;
     auto* routing = routing_row();

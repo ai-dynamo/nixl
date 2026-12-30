@@ -7,6 +7,8 @@ Run eight torchrun processes on one NVLink fabric clique with
 `--mode direct --output direct.json`. Then run four processes on each of two
 NVLink domains with `--mode hybrid --output hybrid.json --reference direct.json`.
 Both launches use attention ranks 0, 1, 2, 4, 5 and FFN ranks 3, 6, 7.
+Hybrid swaps FFN world IDs 3 and 6 across domains to exercise expert routing
+when physical placement differs from the FFN roster order.
 
 Each launch checks eager and fixed-shape graph replay against its own oracle for
 compact and expert-major receives, BF16 and FP8 payloads, and both reduction
@@ -28,6 +30,8 @@ from nixl.runtime import ep  # type: ignore[attr-defined]
 
 ATTENTION = (0, 1, 2, 4, 5)
 WORKERS = (3, 6, 7)
+# Keep IDs sorted within each domain so rail peers use matching local GPUs.
+HYBRID_WORLD_IDS = (0, 1, 2, 6, 3, 4, 5, 7)
 BUCKET = 4
 CAPACITY = 8
 HIDDEN = 512
@@ -64,7 +68,7 @@ def inputs(ordinal, phase, fp8, device, empty_relay):
     if phase == 2:
         routes[ordinal:] = -1
     if phase == 3 and empty_relay:
-        # Ranks 4 and 6 relay traffic from 0 and 2 to FFN 7, with no local tokens or replies.
+        # In hybrid, idle FFN 3 and empty Attention 4 relay traffic from 0 and 1 to FFN 7.
         routes = routes % EXPERTS_PER_FFN + WORKERS.index(7) * EXPERTS_PER_FFN
     if phase == 4:
         routes.fill_(-1)
@@ -358,7 +362,9 @@ def main():
             == 1
         ), devices
 
-    if rank in ATTENTION:
+    # Fabric records and collectives stay in process order. AFD routes by world ID.
+    afd_rank = HYBRID_WORLD_IDS[rank] if args.mode == "hybrid" else rank
+    if afd_rank in ATTENTION:
         buffer_cls, limits = ep.AFDAttentionBuffer, dict(max_ffn_ranks=len(WORKERS))
     else:
         buffer_cls, limits = ep.AFDFFNBuffer, dict(max_attention_ranks=len(ATTENTION))
@@ -366,7 +372,7 @@ def main():
         for multiple in (False, True):
             buf = buffer_cls(
                 **limits,
-                world_rank=rank,
+                world_rank=afd_rank,
                 store=store,
                 max_num_scaleout_ranks=expected_topology[1],
                 max_num_scaleup_ranks=expected_topology[2],
@@ -378,17 +384,21 @@ def main():
                 num_experts_per_rank=EXPERTS_PER_FFN,
                 explicitly_destroy=True,
             )
-            buf.connect_ranks([peer for peer in range(world) if peer != rank])
+            buf.connect_ranks([peer for peer in range(world) if peer != afd_rank])
             dist.barrier(group=group)
             buf.set_active_ranks(list(range(world)))
             assert buf._get_mode() == args.mode
+            if args.mode == "hybrid":
+                mapping = buf.runtime.get_rank_mapping()
+                assert mapping[afd_rank] == rank, mapping
+                assert tuple(mapping[r] for r in WORKERS) == (4, 3, 7), mapping
             for expanded in (False, True):
                 for empty in (False, True):
                     key = f"fp8={fp8},multiple={multiple},expanded={expanded},empty_relay_and_delay={empty}"
                     records[key] = run_case(
-                        buf, rank, fp8, device, group, empty, expanded
+                        buf, afd_rank, fp8, device, group, empty, expanded
                     )
-            check_afd_modes(buf, rank, WORKERS, HIDDEN, EXPERTS_PER_FFN, fp8)
+            check_afd_modes(buf, afd_rank, WORKERS, HIDDEN, EXPERTS_PER_FFN, fp8)
             buf.barrier(with_cpu_sync=True)
             dist.barrier(group=group)
             buf.destroy()
@@ -398,12 +408,13 @@ def main():
                     flush=True,
                 )
     all_records = [None] * world
-    dist.all_gather_object(all_records, records, group=group)
+    dist.all_gather_object(all_records, (afd_rank, records), group=group)
     if rank == 0:
+        by_world_id = dict(all_records)
         data = {
             "role_ids": list(ATTENTION),
             "ffn_ids": list(WORKERS),
-            "observations": all_records,
+            "observations": [by_world_id[r] for r in range(world)],
         }
         if args.reference:
             expected = json.loads(args.reference.read_text())

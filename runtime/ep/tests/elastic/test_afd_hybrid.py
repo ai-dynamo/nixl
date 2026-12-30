@@ -9,9 +9,11 @@ On one node per domain, with four visible GPUs on each node, run:
 """
 
 import os
+from unittest import TestCase
 
 import torch
 import torch.distributed as dist
+from test_afd import check_counter_exchange
 from test_afd_fp8 import HIDDEN as PACKED_HIDDEN
 from test_afd_fp8 import packed_inputs
 
@@ -340,6 +342,35 @@ def main():
         buf.barrier(with_cpu_sync=True)
         dist.barrier(group=group)
         buf.destroy()
+    if (domains, width) == (2, 4):
+        # Both outgoing histograms fit (two FFNs). Each domain's count row
+        # covers four positions, including encoded zeros for Attention ranks.
+        layout = "AAFAAFAA"
+        if layout[rank] == "A":
+            buffer_cls, limits = ep.AFDAttentionBuffer, dict(
+                max_ffn_ranks=layout.count("F")
+            )
+        else:
+            buffer_cls, limits = ep.AFDFFNBuffer, dict(
+                max_attention_ranks=layout.count("A")
+            )
+        for experts in (512, 513):
+            wide = dict(config, hidden=512, num_topk=1, num_experts_per_rank=experts)
+            buf = buffer_cls(**limits, **wide)
+            buf.connect_ranks([peer for peer in range(world) if peer != rank])
+            dist.barrier(group=group)
+            if experts == 513:
+                with TestCase().assertRaisesRegex(RuntimeError, "AFD hybrid expert"):
+                    buf.set_active_ranks(list(range(world)))
+                assert not buf.runtime.is_activated
+            else:
+                buf.set_active_ranks(list(range(world)))
+                assert buf._get_mode() == "hybrid"
+                with torch.device(device):
+                    check_counter_exchange(buf, rank, layout, wide["hidden"])
+                buf.barrier(with_cpu_sync=True)
+            dist.barrier(group=group)
+            buf.destroy()
     for wire in ("nvfp4", "fp8_ue8m0", "fp8_unscaled"):
         check_packed_hybrid(rank, world, width, store, group, device, wire)
     dist.destroy_process_group()

@@ -24,6 +24,11 @@ struct WorkspaceLayout {
     // so that one buffer can be reused for all cases
     static constexpr int kNumMaxExperts = 2048;
 
+    // Host channel selection and the JIT kernel need the same bound before the AFD roster is known.
+    __host__ __device__ static constexpr int expert_capacity(int max_ranks, int experts_per_rank) {
+        return std::min(max_ranks * experts_per_rank, kNumMaxExperts);
+    }
+
     __forceinline__ __device__ __host__
     explicit WorkspaceLayout(void* workspace): workspace(workspace) {}
 

@@ -133,7 +133,17 @@ Direct AFD serves Attention and FFN ranks within one NVLink domain. All ranks
 must agree on the hidden size, top-k, expert slots per FFN, dispatch format,
 reduction setting and maximum token capacity. Call `connect_ranks`
 with every participating peer in the same round. `set_active_ranks` activates
-the connected role roster. Logical expert IDs number the FFNs in ascending world-rank order.
+the connected role roster. For `E = num_experts_per_rank`, the AFD expert ID is
+`ffn_ordinal * E + local_expert_idx`, where FFNs are numbered in ascending
+world-rank order starting at zero. Map model experts to these slots before dispatch.
+
+Activation checks that the FFN count times `E` fits the 2,048 outgoing expert
+counters. Direct AFD also needs one incoming row of `E` counters per Attention
+sender on each FFN, with a separate limit of 2,048. For example, 64 Attention
+ranks and 8 FFNs with 32 slots each use 256 outgoing and 2,048 incoming counters.
+Hybrid AFD aggregates counts through relays. Each domain's physical row must
+fit 2,048 expert counters, so its scale-up width times `E` also has to fit.
+That width includes Attention positions and any gaps in the active mask.
 
 Both the constructor and `get_buffer_size_hint()` require the maximum number
 of ranks of the opposite role. Pass this limit by name or positionally after

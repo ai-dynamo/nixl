@@ -54,11 +54,10 @@ BufferBase::BufferBase(const BufferConfig& config, int64_t num_bytes, int64_t mi
     EP_HOST_ASSERT(0 <= world_rank and world_rank < max_num_ranks and
                    "World rank is outside the declared maximum world");
 
-    // All declared slots must fit, including currently inactive ranks.
     EP_HOST_ASSERT(0 < config.num_experts_per_rank and
                    "The number of physical expert slots per rank must be positive");
-    EP_HOST_ASSERT(static_cast<int64_t>(max_num_ranks) * config.num_experts_per_rank <= layout::WorkspaceLayout::kNumMaxExperts and
-                   "The declared maximum world's physical expert slots exceed workspace capacity");
+    EP_HOST_ASSERT(config.num_experts_per_rank <= layout::WorkspaceLayout::kNumMaxExperts and
+                   "Local expert slots exceed workspace capacity");
 
     EP_HOST_ASSERT(num_bytes > 0 and num_bytes % kNumAlignmentBytes == 0);
     NIXL_DEBUG << "Initializing NIXL runtime ep buffer with " << num_bytes << " bytes at world rank " << world_rank;
@@ -480,7 +479,7 @@ int BufferBase::get_max_num_fp8_sf_packs(int hidden) {
 
 int BufferBase::channels_per_sm(const DispatchLayout& layout, int topk) const {
     return get_num_channels_per_sm(layout.hidden(), layout.hidden_bytes(), layout.num_sf_packs, topk,
-                                   max_num_ranks * config.num_experts_per_rank, max_num_ranks,
+                                   layout::WorkspaceLayout::expert_capacity(max_num_ranks, config.num_experts_per_rank), max_num_ranks,
                                    jit::device_runtime->get_num_smem_bytes(), config.prefer_overlap_with_compute,
                                    config.shape.max_num_scaleout_ranks, config.num_launch_sms);
 }
