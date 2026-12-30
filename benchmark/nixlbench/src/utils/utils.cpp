@@ -177,6 +177,9 @@ NB_ARG_BOOL(reregister_mem, false, "Register and deregister memory on every iter
 NB_ARG_BOOL(prepared_xfer,
             false,
             "Use prepared transfer API (prepare+make), incompatible with reregister_mem");
+NB_ARG_BOOL(skip_desc_merge,
+            false,
+            "Do not merge contiguous descriptors of a prepared transfer (needs prepared_xfer)");
 NB_ARG_INT32(pipeline_depth, 1, "Number of transfer requests in flight simultaneously");
 NB_ARG_INT32(large_blk_iter_ftr,
              16,
@@ -230,6 +233,12 @@ NB_ARG_INT32(etcd_barrier_poll_ms,
              "apart. Smaller values (e.g. 10) narrow that spread but increase load on the etcd "
              "server while ranks wait. At most 3000, so a termination signal is seen within 3 s. "
              "The barrier timeout does not depend on it.");
+NB_ARG_INT32(etcd_msg_poll_ms,
+             3000,
+             "Interval in ms at which the ETCD runtime polls for a point-to-point message and "
+             "its acknowledgment, which setup exchanges several times. Smaller values shorten "
+             "setup but increase load on the etcd server while ranks wait. At most 3000, so a "
+             "termination signal is seen within 3 s. The message timeout does not depend on it.");
 
 NB_ARG_STRING(asio_address,
               "127.0.0.1",
@@ -461,6 +470,7 @@ bool xferBenchConfig::use_hugepages = false;
 std::string xferBenchConfig::device_list = "";
 std::string xferBenchConfig::etcd_endpoints = "";
 int xferBenchConfig::etcd_barrier_poll_ms = 3000;
+int xferBenchConfig::etcd_msg_poll_ms = 3000;
 std::string xferBenchConfig::asio_address = "127.0.0.1";
 std::uint16_t xferBenchConfig::asio_port = 12345;
 std::uint32_t xferBenchConfig::asio_recv_timeout_s = 15;
@@ -487,6 +497,7 @@ std::string xferBenchConfig::filenames = "";
 bool xferBenchConfig::storage_enable_direct = false;
 bool xferBenchConfig::reregister_mem = false;
 bool xferBenchConfig::prepared_xfer = false;
+bool xferBenchConfig::skip_desc_merge = false;
 int xferBenchConfig::pipeline_depth = 1;
 size_t xferBenchConfig::memos_keys_per_thread = 0;
 bool xferBenchConfig::memos_reuse_local = false;
@@ -1067,6 +1078,11 @@ xferBenchConfig::loadParams(void) {
         std::cerr << "etcd_barrier_poll_ms must be between 1 and 3000" << std::endl;
         return -1;
     }
+    etcd_msg_poll_ms = NB_ARG(etcd_msg_poll_ms);
+    if (etcd_msg_poll_ms < 1 || etcd_msg_poll_ms > 3000) {
+        std::cerr << "etcd_msg_poll_ms must be between 1 and 3000" << std::endl;
+        return -1;
+    }
     asio_address = NB_ARG(asio_address);
     asio_port = NB_ARG(asio_port);
     asio_recv_timeout_s = NB_ARG(asio_recv_timeout_s);
@@ -1092,6 +1108,7 @@ xferBenchConfig::loadParams(void) {
     recreate_xfer = NB_ARG(recreate_xfer);
     reregister_mem = NB_ARG(reregister_mem);
     prepared_xfer = NB_ARG(prepared_xfer);
+    skip_desc_merge = NB_ARG(skip_desc_merge);
     use_hugepages = NB_ARG(use_hugepages);
     if (use_hugepages && (total_buffer_size % HUGEPAGE_SIZE) != 0) {
         size_t hugepage_aligned_size = ROUND_UP(total_buffer_size, HUGEPAGE_SIZE);
@@ -1112,6 +1129,11 @@ xferBenchConfig::loadParams(void) {
     if (prepared_xfer && reregister_mem) {
         std::cerr << "prepared_xfer is incompatible with reregister_mem: the prepared "
                      "descriptor list handles pin the registration."
+                  << std::endl;
+        return -1;
+    }
+    if (skip_desc_merge && !prepared_xfer) {
+        std::cerr << "skip_desc_merge requires prepared_xfer: only makeXferReq merges descriptors."
                   << std::endl;
         return -1;
     }
@@ -1340,6 +1362,8 @@ xferBenchConfig::printConfig() {
             printOption("ETCD Endpoint ", etcd_endpoints);
             printOption("ETCD barrier poll interval (--etcd_barrier_poll_ms=N)",
                         std::to_string(etcd_barrier_poll_ms));
+            printOption("ETCD message poll interval (--etcd_msg_poll_ms=N)",
+                        std::to_string(etcd_msg_poll_ms));
         }
     } else if (runtime_type == XFERBENCH_RT_ASIO) {
         printOption("ASIO Address (--asio_address) ", asio_address);
@@ -1375,6 +1399,8 @@ xferBenchConfig::printConfig() {
                     std::to_string(reregister_mem));
         printOption("Prepared xfer (prep+make) (--prepared_xfer=[0,1])",
                     std::to_string(prepared_xfer));
+        printOption("Skip descriptor merge (--skip_desc_merge=[0,1])",
+                    std::to_string(skip_desc_merge));
         printOption("Pipeline depth (--pipeline_depth=N)", std::to_string(pipeline_depth));
         printOption("Use hugepages (--use_hugepages=[0,1])", std::to_string(use_hugepages));
 
