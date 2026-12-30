@@ -187,13 +187,18 @@ nixl_status_t
 nixlUcxChunkBackendReqH::status() {
     // Read before the shared status: a failed chunk stores its status before it decrements
     const bool last = sharedState_->pendingReqs.load() == 1;
-    // First check if entire request was cancelled or failed
+    // The requests of this chunk use its buffers until they complete, even if the
+    // entire request was cancelled or another chunk failed
+    const nixl_status_t ret = nixlUcxBackendReqH::status();
+    if (ret == NIXL_IN_PROG) {
+        return ret;
+    }
+
     const nixl_status_t status = sharedState_->status.load();
     if (status != NIXL_SUCCESS) {
         return status;
     }
 
-    const nixl_status_t ret = nixlUcxBackendReqH::status();
     if ((ret != NIXL_SUCCESS) || (this != &sharedState_->chunks.front()) ||
         sharedState_->notif.empty()) {
         return ret;
