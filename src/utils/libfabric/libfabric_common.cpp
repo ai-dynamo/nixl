@@ -19,6 +19,7 @@
 #include "libfabric_common.h"
 #include "common/nixl_log.h"
 
+#include <algorithm>
 #include <iomanip>
 #include <sstream>
 #include <atomic>
@@ -76,16 +77,21 @@ getAvailableNetworkDevices() {
             cur->fabric_attr->name) {
 
             std::string device_name = cur->domain_attr->name;
-            std::string provider_name = cur->fabric_attr->prov_name;
+            std::string reported_name = cur->fabric_attr->prov_name;
+
+            // find core provider Ex: verbs;ofi_rxm
+            std::string provider_name = reported_name.substr(0, reported_name.find(';'));
 
             NIXL_TRACE << "Found device - domain: " << device_name << ", provider=" << provider_name
+                       << " (reported as " << reported_name << ")"
                        << ", ep_type=" << cur->ep_attr->type << ", caps=" << std::hex << cur->caps
                        << std::dec;
 
-            if (provider_device_map.find(provider_name) == provider_device_map.end()) {
-                provider_device_map[provider_name] = {};
+            // record a domain the first time it is seen.
+            auto &devices = provider_device_map[provider_name];
+            if (std::find(devices.begin(), devices.end(), device_name) == devices.end()) {
+                devices.push_back(device_name);
             }
-            provider_device_map[provider_name].push_back(device_name);
         }
     }
 
@@ -102,6 +108,8 @@ getAvailableNetworkDevices() {
         return {"cxi", provider_device_map["cxi"]};
     } else if (provider_device_map.find("efa") != provider_device_map.end()) {
         return {"efa", provider_device_map["efa"]};
+    } else if (provider_device_map.find("verbs") != provider_device_map.end()) {
+        return {"verbs", provider_device_map["verbs"]};
     } else if (provider_device_map.find("tcp") != provider_device_map.end()) {
         return {"tcp", {provider_device_map["tcp"][0]}};
     } else if (provider_device_map.find("sockets") != provider_device_map.end()) {

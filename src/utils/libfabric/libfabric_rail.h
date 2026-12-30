@@ -411,7 +411,27 @@ public:
     std::string device_name; ///< EFA device name for this rail
     std::string provider_name; ///< Provider name (e.g., "efa", "efa-direct")
     char ep_name[LF_EP_NAME_MAX_LEN]; ///< Endpoint name for connection setup
+    size_t ep_name_len; ///< Bytes fi_getname() actually wrote into ep_name
     struct fid_ep *endpoint; ///< Libfabric endpoint handle
+
+    /** Whether a sender on this rail must put its own peer index in the immediate data of
+     *  every remote write, because the provider reports no source address for one.
+     *
+     *  A remote write is not associated with a posted operation on the target, so libfabric
+     *  makes no promise that fi_cq_readfrom() fills in its source address, and the verbs
+     *  provider reaches FI_EP_RDM through ofi_rxm, which does not fill one in. Senders then
+     *  identify themselves in the only field a write carries, at the cost of being
+     *  distinguishable among at most NIXL_IMM_PEER_IDX_MAX + 1 peers.
+     *
+     *  Both ends of a connection run the same provider -- providers are not wire-compatible
+     *  with one another -- so the two sides always agree on this without negotiating it.
+     *
+     *  Providers that do report a source address, such as efa, are unaffected: they keep the
+     *  RESERVED field zero and resolve senders through the address vector as before. */
+    bool
+    stampsSenderIndex() const {
+        return provider_name == "verbs";
+    }
 
     /** Initialize libfabric rail with all resources */
     nixlLibfabricRail(const std::string &device,

@@ -849,6 +849,12 @@ nixlLibfabricEngine::createAgentConnection(
     // next peer. The dead name a failure leaves is harmless: agent_names_ is used for its size.
     agent_names_.push_back(agent_name);
 
+    // Save local agent's index
+    if (agent_name == localAgent &&
+        conn->agent_index_ <= static_cast<size_t>(NIXL_IMM_PEER_IDX_MAX)) {
+        conn->my_index_at_peer_ = static_cast<uint8_t>(conn->agent_index_);
+    }
+
     conn->rail_remote_addr_list_.reserve(rail_manager_.getNumRails());
 
     // Process all rails in one operation
@@ -874,10 +880,16 @@ nixlLibfabricEngine::createAgentConnection(
     // them locally.
     if (agent_name != localAgent) {
         bool buffered = false;
+        uint8_t buffered_index_at_peer = NIXL_IMM_PEER_IDX_UNKNOWN;
         std::optional<uint16_t> rejected_ver;
         {
             std::lock_guard<std::mutex> plk(pending_handshake_mutex_);
-            buffered = (pending_inbound_handshakes_.erase(agent_name) > 0);
+            auto pending = pending_inbound_handshakes_.find(agent_name);
+            if (pending != pending_inbound_handshakes_.end()) {
+                buffered = true;
+                buffered_index_at_peer = pending->second;
+                pending_inbound_handshakes_.erase(pending);
+            }
             auto rejected = pending_rejected_handshakes_.find(agent_name);
             if (rejected != pending_rejected_handshakes_.end()) {
                 rejected_ver = rejected->second;
@@ -892,6 +904,8 @@ nixlLibfabricEngine::createAgentConnection(
         if (buffered) {
             {
                 std::lock_guard<std::mutex> hlk(conn->handshake_mutex_);
+                // Carried from handleHandshake, which had no connection to put it on yet.
+                conn->my_index_at_peer_ = buffered_index_at_peer;
                 conn->handshake_received_.store(true, std::memory_order_release);
             }
             conn->handshake_cv_.notify_all();
@@ -1366,6 +1380,7 @@ nixlLibfabricEngine::postXferDescriptors(nixlLibfabricReq::OpType op_type,
 #else
     const bool is_cuda_vram = false;
 #endif
+    const bool stamp_sender = rail_manager_.stampsSenderIndex();
 
     // A FI_MORE post rings no doorbell; a rail's queued batch is only submitted by a later
     // non-FI_MORE post on the same rail. Rails are resolved per-buffer, so descriptors of one
@@ -1457,7 +1472,10 @@ nixlLibfabricEngine::postXferDescriptors(nixlLibfabricReq::OpType op_type,
             apply_fi_more,
             local[desc_idx].devId,
             is_cuda_vram,
-            write_batch_ptr);
+            write_batch_ptr,
+            stamp_sender ?
+                std::optional<uint8_t>(conn->my_index_at_peer_.load(std::memory_order_relaxed)) :
+                std::nullopt);
 
         submitted_count += desc_submitted_count;
         if (status != NIXL_SUCCESS) {
@@ -1562,6 +1580,17 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
             NIXL_ERROR << "Connection mismatch for descriptor " << desc_idx;
             return NIXL_ERR_MISMATCH;
         }
+    }
+
+    // On a provider that stamps the sender index, the target can attribute our writes only by
+    // the index it gave us in its handshake. A peer that ran out of indices sends none: refuse
+    // the write rather than post one it would credit to whichever agent holds index 0.
+    if (op_type == nixlLibfabricReq::WRITE && rail_manager_.stampsSenderIndex() &&
+        conn->my_index_at_peer_.load(std::memory_order_relaxed) == NIXL_IMM_PEER_IDX_UNKNOWN) {
+        NIXL_ERROR << "Cannot write to '" << remote_agent
+                   << "': it assigned this agent no index of at most " << +NIXL_IMM_PEER_IDX_MAX
+                   << ", so it could not attribute the writes on this provider";
+        return NIXL_ERR_NOT_SUPPORTED;
     }
 
     // Reserve base_offset once per transfer so all descriptors see a stable rail assignment.

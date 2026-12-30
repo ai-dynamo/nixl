@@ -35,6 +35,20 @@ Validated compatibility with:
 
 Any other Libfabric providers should also work but have not been validated in production environments. Community validation and feedback are highly appreciated!
 
+### InfiniBand / RoCE (verbs provider)
+
+The plugin selects the `verbs` provider when no `cxi` or `efa` device is present. Because `verbs` has no native `FI_EP_RDM`, libfabric serves the plugin's RDM endpoints through the `ofi_rxm` utility provider, and reports the pair as `verbs;ofi_rxm`.
+
+Two consequences are worth knowing:
+
+- **Device selection.** `verbs` enumerates every RDMA-capable interface, including management NICs. All rails must share one address family, so a host that mixes (for example) an IPv4 RDMA fabric with an unconfigured management port will fail to form its address vectors. Restrict the provider to the intended interfaces with `FI_VERBS_IFACE`, which prefix-matches the network interface name:
+
+  ```bash
+  export FI_VERBS_IFACE=rdma   # matches rdma0, rdma1, ... and excludes eth0/eth1
+  ```
+
+- **Peers per agent.** `ofi_rxm` reports no source address on a remote-write completion, since such a write is not associated with a posted operation on the target. Senders therefore identify themselves in the immediate data of each write instead. InfiniBand immediate data is 32 bits in total. The agent's own connection takes index 0, leaving **254 indices for remote peers**. Indices are never returned: every new connection to a peer, including a reconnect after a disconnect or a failed connection attempt, uses one for the lifetime of the agent. Once they run out, a newly connected peer's writes to this agent fail on that peer with `NIXL_ERR_NOT_SUPPORTED`. Providers that do report a source address, such as `efa`, have no such limit.
+
 ### AWS Neuron (Trainium) requirements
 
 For `FI_HMEM_NEURON` (VRAM_SEG registration of Neuron device memory) the plugin requires **one EFA network interface per Neuron device** attached to the instance at launch time, so that each Neuron device has a paired EFA NIC for peer-direct RDMA.
