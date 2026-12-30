@@ -45,7 +45,7 @@ private:
         int max_attention_ranks, max_ffn_ranks;
     };
     struct Arena {
-        int64_t shared_bytes, dispatch_send_bytes, combine_send_bytes;
+        int64_t shared_bytes, send_bytes;
     };
     const Options options;
 
@@ -53,7 +53,7 @@ private:
     static Options resolve_options(const BufferShape& shape, AFDRole role, const std::string& dispatch_format,
                                    int max_attention_ranks, int max_ffn_ranks);
     static Arena calculate_arena(BufferShape shape, const Options& options);
-    int64_t send_offset(int bucket, bool dispatch) const;
+    int64_t send_offset(int bucket) const;
     void require_role(AFDRole expected) const;
     void prepare_routing(topology::EPTopology& next, const std::vector<int>& attention_ranks,
                          const std::vector<int>& ffn_ranks);

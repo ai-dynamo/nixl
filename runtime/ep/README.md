@@ -156,6 +156,14 @@ For example, with one Attention rank and seven FFNs, use
 `ep.AFDFFNBuffer(max_attention_ranks=1, **config)` on each FFN. Query the FFN
 allocation with `ep.AFDFFNBuffer.get_buffer_size_hint(max_attention_ranks=1, **sizing)`.
 
+For direct-only buffers (`max_num_scaleout_ranks=1`), each FFN reserves dispatch
+space for `max_attention_ranks` senders. In the example above, passing 1 instead
+of 7 reserves space for a single sender before alignment. Each Attention rank
+reserves `min(max_ffn_ranks, num_topk)`
+reply slots per token with multiple reduction enabled and `num_topk` otherwise.
+For hybrid-capable buffers, the rank limit constrains membership while allocation
+uses the declared topology, even when only one domain is active.
+
 Attention ranks call `dispatch_send` with tokens and routes, then use its handle
 in `output, event = buffer.combine_recv(handle)`. FFN ranks call `dispatch_recv`,
 apply routing weights to their expert outputs, and return BF16 replies with `combine_send`.
@@ -209,8 +217,10 @@ the wire format, available shared memory and compute overlap preference.
 
 Both hybrid roles reserve space for forwarding over RDMA and NVLink. FFNs also
 reserve the dispatch token inbox. Attention ranks reserve dispatch send staging
-and the final combine inbox. Each role reuses its registration between dispatch
-and combine and sizes it for the larger phase.
+and the final combine inbox. Each role uses one registration with separate receive
+and send regions. Each region fits the larger of its dispatch and combine needs.
+This lets NVLink peers deliver new tokens while the NIC is still reading the
+previous replies. The FFN allocation can equal the regular EP allocation.
 
 ## Topology and graph replay
 

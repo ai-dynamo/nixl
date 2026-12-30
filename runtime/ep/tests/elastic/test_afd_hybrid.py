@@ -140,6 +140,82 @@ def check_exchange(buf, rank, attention, ffn, width, cpu_sync, device):
         assert not handle.num_recv_tokens_per_expert_list
 
 
+def check_hybrid_intervals(config, group):
+    # AFFF|FFFA. Rank 4 stages the remote reply to 0, then receives from 7 over NVLink.
+    rank = config["world_rank"]
+    attention = (0, 7)
+    ffn = range(1, 7)
+    target = 4
+    hidden = 4096
+    sms = 24
+    options = dict(
+        config,
+        hidden=hidden,
+        num_topk=1,
+        num_experts_per_rank=1,
+        num_launch_sms=sms,
+        num_max_tokens_per_rank=3 * sms * 8 + 1,  # At most eight channels per SM.
+    )
+    buf = (
+        ep.AFDFFNBuffer(max_attention_ranks=len(attention), **options)
+        if rank in ffn
+        else ep.AFDAttentionBuffer(max_ffn_ranks=len(ffn), **options)
+    )
+    buf.connect_ranks([peer for peer in range(8) if peer != rank])
+    dist.barrier(group=group)
+    buf.set_active_ranks(list(range(8)))
+    assert buf._get_mode() == "hybrid"
+
+    # Every channel rings after three records. Channel zero also rings for a fourth.
+    count = 3 * buf._afd_dispatch_channels() + 1
+    assert count <= buf.num_max_tokens_per_rank
+    tokens = torch.arange(count)
+
+    def payload(step):
+        rows = torch.full((count, hidden), step + 1, dtype=torch.bfloat16)
+        # Keep the token key exact in BF16 even above 256.
+        rows[:, 0] = tokens // 32
+        rows[:, 1] = tokens % 32
+        return rows
+
+    # Queue each combine before the next dispatch without synchronizing between rounds.
+    sources = attention * 4
+    if rank in ffn:
+        received = []
+        for _ in sources:
+            rows, ids, _, handle, _ = buf.dispatch_recv(do_cpu_sync=False)
+            buf.combine_send(-rows, handle)
+            received.append((rows, ids, handle.num_recv_tokens_device))
+        expected_count = count if rank == target else 0
+        for step, (rows, ids, total) in enumerate(received):
+            assert total.item() == expected_count
+            if rank == target:
+                assert ids[:count].count_nonzero().item() == 0
+                order = (rows[:count, 0].int() * 32 + rows[:count, 1].int()).argsort()
+                assert torch.equal(rows[:count][order], payload(step))
+    else:
+        routes = torch.full((count, 1), ffn.index(target), dtype=ep.topk_idx_t)
+        replies = []
+        for step, source in enumerate(sources):
+            n = count if rank == source else 0
+            x = payload(step)[:n]
+            handle, _ = buf.dispatch_send(x, routes[:n])
+            result, _ = buf.combine_recv(handle)
+            replies.append((result, x))
+            if rank == source == 0:
+                torch.cuda._sleep(100000)
+        for result, x in replies:
+            assert torch.equal(result, -x)
+    buf.barrier(with_cpu_sync=True)
+    dist.barrier(group=group)
+    buf.destroy()
+    if rank == 0:
+        print(
+            f"AFD hybrid full and partial intervals passed with {count} tokens",
+            flush=True,
+        )
+
+
 def check_packed_hybrid(rank, world, width, store, group, device, wire):
     attention = tuple(range(0, world, width))
     ffn = tuple(rank for rank in range(world) if rank not in attention)
@@ -279,7 +355,7 @@ def main():
         hidden=HIDDEN,
         num_topk=TOPK,
     )
-    # At this capacity the FFN dispatch arena exceeds Attention BF16 combine even with FP8.
+    # Here both FFN and regular EP need the full dispatch inbox plus combine send storage.
     for fp8 in (False, True):
         probe = dict(
             sizing,
@@ -298,7 +374,7 @@ def main():
             < ep.AFDFFNBuffer.get_buffer_size_hint(
                 max_attention_ranks=num_attention, **probe, dispatch_format=wire
             )
-            < ep.ElasticBuffer.get_buffer_size_hint(
+            == ep.ElasticBuffer.get_buffer_size_hint(
                 **probe, use_fp8_dispatch=fp8, num_zero_copy_slots=0
             )
         )
@@ -343,6 +419,8 @@ def main():
         dist.barrier(group=group)
         buf.destroy()
     if (domains, width) == (2, 4):
+        with torch.device(device):
+            check_hybrid_intervals(config, group)
         # Both outgoing histograms fit (two FFNs). Each domain's count row
         # covers four positions, including encoded zeros for Attention ranks.
         layout = "AAFAAFAA"

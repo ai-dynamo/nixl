@@ -168,6 +168,12 @@ def run(rank, layout, fp8):
         }
         token_bytes = buffer_cls.get_buffer_size_hint(**options)
         assert ARENA_ALIGNMENT < token_bytes < union
+        # Compare the actual peer count with the largest possible opposite roster.
+        max_bytes = buffer_cls.get_buffer_size_hint(**(options | {bound: world - 1}))
+        if num_peers == 1 and (rank in ffn or multiple):
+            assert token_bytes < max_bytes
+        else:
+            assert token_bytes == max_bytes
         construction = {
             **options,
             "num_experts_per_rank": EXPERTS_PER_FFN,

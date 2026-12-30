@@ -243,7 +243,9 @@ class AFDAttentionBuffer(_AFDBufferBase):
         """Return the Attention allocation in bytes, excluding workspace.
 
         Use the same `max_ffn_ranks` as in the constructor.
-        Match the capacities, format and reduction setting.
+        Direct-only buffers reserve `min(max_ffn_ranks, num_topk)` reply slots per
+        token with multiple reduction enabled and `num_topk` slots otherwise.
+        Hybrid-capable buffers reserve space for the full declared topology.
         """
         return cls._get_afd_buffer_size_hint(
             max_num_scaleout_ranks,
@@ -447,7 +449,8 @@ class AFDFFNBuffer(_AFDBufferBase):
         """Return the FFN allocation in bytes, excluding workspace.
 
         Use the same `max_attention_ranks` as in the constructor.
-        Match the capacities, format and reduction setting.
+        Direct-only buffers reserve dispatch rows for `max_attention_ranks` senders.
+        Hybrid-capable buffers reserve space for the full declared topology.
         """
         return cls._get_afd_buffer_size_hint(
             max_num_scaleout_ranks,

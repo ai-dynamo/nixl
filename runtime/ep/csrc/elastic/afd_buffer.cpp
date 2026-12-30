@@ -47,16 +47,17 @@ AFDBuffer::Arena AFDBuffer::calculate_arena(BufferShape shape, const Options& op
     if (direct_only) {
         shape.max_num_scaleup_ranks = attention ? options.max_ffn_ranks : options.max_attention_ranks;
         const auto recv = attention ? combine_bytes(shape).scaleup_recv : dispatch_bytes(shape, hidden_bytes, packs).scaleup_recv;
-        return {math::align(recv, kNumAlignmentBytes), 0, 0};
+        return {math::align(recv, kNumAlignmentBytes), 0};
     }
 
-    // Both roles relay hybrid traffic. Each phase stages sends at its own tail.
+    // The next dispatch can write over NVLink while the NIC still reads the previous
+    // combine send. Keep all receive rows below the shared RDMA send region.
     const auto dispatch = dispatch_bytes(shape, hidden_bytes, packs);
     const auto combine = combine_bytes(shape);
-    const int64_t dispatch_send = attention ? dispatch.scaleout_send : 0;
-    const auto dispatch_total = dispatch.scaleout_recv + (attention ? 0 : dispatch.scaleup_recv) + dispatch_send;
-    const auto combine_total = combine.scaleup_recv + (attention ? combine.scaleout_recv : 0) + combine.scaleout_send;
-    return {math::align(std::max(dispatch_total, combine_total), kNumAlignmentBytes), dispatch_send, combine.scaleout_send};
+    const auto dispatch_recv = dispatch.scaleout_recv + (attention ? 0 : dispatch.scaleup_recv);
+    const auto combine_recv = combine.scaleup_recv + (attention ? combine.scaleout_recv : 0);
+    const auto send = std::max(attention ? dispatch.scaleout_send : 0, combine.scaleout_send);
+    return {math::align(std::max(dispatch_recv, combine_recv) + send, kNumAlignmentBytes), send};
 }
 
 int64_t AFDBuffer::get_buffer_size_hint(const BufferShape& shape, AFDRole role, const std::string& dispatch_format,
@@ -79,13 +80,13 @@ int AFDBuffer::get_afd_dispatch_channels() const {
     return config.num_launch_sms * channels_per_sm(options.layout, config.shape.num_topk);
 }
 
-int64_t AFDBuffer::send_offset(int bucket, bool dispatch) const {
+int64_t AFDBuffer::send_offset(int bucket) const {
     const auto shape = exchange_shape(bucket, config.shape.hidden, config.shape.num_topk);
     if (active_rank_topology().mode == topology::kModeDirect)
         return 0;
     const auto arena = calculate_arena(shape, options);
     EP_HOST_ASSERT(arena.shared_bytes <= get_num_bytes() and "Exchange requires more than the reserved shared buffer capacity");
-    return get_num_bytes() - (dispatch ? arena.dispatch_send_bytes : arena.combine_send_bytes);
+    return get_num_bytes() - arena.send_bytes;
 }
 
 void AFDBuffer::prepare_routing(topology::EPTopology& next, const std::vector<int>& attention_ranks,
@@ -179,7 +180,7 @@ AFDBuffer::dispatch_send(const torch::Tensor& x, const OptionalTensor& sf, const
 
     auto result = run_dispatch({.direction = adaptive::kSend, .layout = layout, .num_topk = config.shape.num_topk,
                                 .num_max_tokens_per_rank = bucket, .expert_alignment = expert_alignment,
-                                .receive_sources = 0, .send_offset = send_offset(bucket, true), .streams = streams,
+                                .receive_sources = 0, .send_offset = send_offset(bucket), .streams = streams,
                                 .x = x, .topk_idx = topk_idx, .sf = packs, .topk_weights = topk_weights,
                                 .do_handle_copy = do_handle_copy, .do_expand = do_expand});
     return {std::move(std::get<4>(result)), std::move(std::get<5>(result))};
@@ -193,7 +194,7 @@ DispatchOutput AFDBuffer::dispatch_recv(bool with_weights, bool do_cpu_sync, boo
     const int sources = topo.num_active_scaleout_ranks() * topo.num_active_scaleup_ranks() - topo.num_ffn_ranks();
     return run_dispatch({.direction = adaptive::kRecv, .layout = options.layout, .num_topk = config.shape.num_topk,
                          .num_max_tokens_per_rank = bucket, .expert_alignment = expert_alignment,
-                         .receive_sources = sources, .send_offset = send_offset(bucket, true), .streams = streams,
+                         .receive_sources = sources, .send_offset = send_offset(bucket), .streams = streams,
                          .cumulative_local_expert_recv_stats = cumulative_local_expert_recv_stats,
                          .with_weights = with_weights, .do_cpu_sync = do_cpu_sync, .do_expand = do_expand,
                          .do_zero_padding = do_zero_padding, .use_tma_aligned_col_major_sf = use_tma_aligned_col_major_sf});
@@ -204,7 +205,7 @@ OptionalEvent AFDBuffer::combine_send(const torch::Tensor& x, const torch::Tenso
                                       bool recv_count_is_exact, int bucket, const StreamOptions& streams, bool expanded) const {
     require_role(AFDRole::FFN);
     auto result = run_combine({.direction = adaptive::kSend, .hidden = config.shape.hidden, .num_topk = config.shape.num_topk,
-                               .num_max_tokens_per_rank = bucket, .send_offset = send_offset(bucket, false), .streams = streams,
+                               .num_max_tokens_per_rank = bucket, .send_offset = send_offset(bucket), .streams = streams,
                                .x = x, .src_metadata = src_metadata, .psum_num_recv_tokens_per_scaleup_rank = psum,
                                .token_metadata_at_forward = forward, .channel_linked_list = linked_list,
                                .recv_count_is_exact = recv_count_is_exact, .use_expanded_layout = expanded});
@@ -217,7 +218,7 @@ CombineOutput AFDBuffer::combine_recv(const torch::Tensor& topk_idx, const torch
                                       const OptionalTensor& out) const {
     require_role(AFDRole::Attention);
     return run_combine({.direction = adaptive::kRecv, .hidden = config.shape.hidden, .num_topk = config.shape.num_topk,
-                        .num_max_tokens_per_rank = bucket, .send_offset = send_offset(bucket, false), .streams = streams,
+                        .num_max_tokens_per_rank = bucket, .send_offset = send_offset(bucket), .streams = streams,
                         .combined_topk_idx = topk_idx, .psum_num_recv_tokens_per_scaleup_rank = psum,
                         .token_metadata_at_forward = forward, .channel_linked_list = linked_list,
                         .bias_0 = bias_0, .bias_1 = bias_1, .out = out, .recv_count_is_exact = true, .use_expanded_layout = expanded});
