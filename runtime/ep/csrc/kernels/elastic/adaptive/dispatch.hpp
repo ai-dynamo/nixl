@@ -92,6 +92,15 @@ static void __instantiate_kernel() {
 
 constexpr int kNumNotifyWarps = 4;
 
+static jit::LaunchArgs get_main_launch_args(Direction direction, bool direct_only, int num_launch_sms,
+                                            int num_threads, int num_smem_bytes) {
+    // Use two-block clusters to overlap with clustered compute kernels.
+    // Direct AFD receivers need just one cluster for counts and signaling. The epilogues handle the payload.
+    constexpr int kClusterDim = 2;
+    const int num_blocks = direct_only and direction == kRecv ? kClusterDim : num_launch_sms;
+    return jit::LaunchArgs(num_blocks, num_threads, num_smem_bytes, kClusterDim, true);
+}
+
 // Dispatch token layout with routing metadata
 static layout::TokenLayout get_dispatch_token_layout(
     int num_hidden_bytes, int num_sf_packs, int num_topk) {
@@ -188,8 +197,7 @@ static void launch_dispatch(void* x, void* sf,
         .topology = topology,
         .num_max_tokens_per_rank = num_max_tokens_per_rank,
         .zero_copy = zero_copy,
-        // NOTES: make cluster dim 2 to overlap with clustered computation kernels
-        .launch_args = jit::LaunchArgs(num_launch_sms, num_threads, num_smem_bytes, 2, true)};
+        .launch_args = get_main_launch_args(direction, num_max_scaleout_ranks == 1, num_launch_sms, num_threads, num_smem_bytes)};
     const auto code = DispatchRuntime::generate(args);
     const auto runtime = jit::compiler->build("adaptive_dispatch", code);
     DispatchRuntime::launch(runtime, args, stream);

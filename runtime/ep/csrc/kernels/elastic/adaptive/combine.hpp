@@ -125,8 +125,7 @@ static void launch_combine(void* x,
         .topology = topology,
         .num_reduced_tokens = num_reduced_tokens,
         .num_max_tokens_per_rank = num_max_tokens_per_rank,
-        // NOTES: make cluster dim 2 to overlap with clustered computation kernels
-        .launch_args = jit::LaunchArgs(num_launch_sms, num_threads, num_smem_bytes, 2, true)
+        .launch_args = get_main_launch_args(direction, direct_only, num_launch_sms, num_threads, num_smem_bytes)
     };
     const auto code = CombineRuntime::generate(args);
     const auto runtime = jit::compiler->build("adaptive_combine", code);
