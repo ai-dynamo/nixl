@@ -441,7 +441,6 @@ TEST_F(ForwardingEngineTest, SuppressesStatusMethodsAndPreservesOutputs) {
          [&](auto &engine) { return engine.prepXfer(NIXL_WRITE, local, remote, "peer", handle); }},
         {"postXfer",
          [&](auto &engine) { return engine.postXfer(NIXL_READ, local, remote, "peer", handle); }},
-        {"checkXfer", [&](auto &engine) { return engine.checkXfer(handle); }},
         {"prepMemView", [&](auto &engine) { return engine.prepMemView(local, view); }},
         {"prepMemView", [&](auto &engine) { return engine.prepMemView(remote_view, view); }},
         {"getPublicData", [&](auto &engine) { return engine.getPublicData(output, data); }},
@@ -478,6 +477,32 @@ TEST_F(ForwardingEngineTest, SuppressesStatusMethodsAndPreservesOutputs) {
     EXPECT_EQ(duration.count(), 123);
     EXPECT_EQ(margin.count(), 7);
     EXPECT_EQ(cost_method, nixl_cost_t::ANALYTICAL_BACKEND);
+}
+
+TEST_F(ForwardingEngineTest, CountsOnlySuccessfulChecksForInjection) {
+    const auto runtime = makeRuntime(R"([[fault_injection.rules]]
+id = "fail-second-completion"
+method = "checkXfer"
+inject_on_occurrence = 2
+status = "NIXL_ERR_BACKEND"
+)");
+    nixlBackendReqH first, failed, second, third;
+    auto engine = makeEngine();
+    EXPECT_CALL(*engine, checkXfer(&first)).WillOnce(Return(NIXL_SUCCESS));
+    EXPECT_CALL(*engine, checkXfer(&failed)).WillOnce(Return(NIXL_ERR_REMOTE_DISCONNECT));
+    EXPECT_CALL(*engine, checkXfer(&second))
+        .WillOnce(Return(NIXL_IN_PROG))
+        .WillOnce(Return(NIXL_IN_PROG))
+        .WillOnce(Return(NIXL_SUCCESS));
+    EXPECT_CALL(*engine, checkXfer(&third)).WillOnce(Return(NIXL_SUCCESS));
+    forwardingEngine wrapper(&params, std::move(engine), runtime);
+
+    EXPECT_EQ(wrapper.checkXfer(&first), NIXL_SUCCESS);
+    EXPECT_EQ(wrapper.checkXfer(&failed), NIXL_ERR_REMOTE_DISCONNECT);
+    EXPECT_EQ(wrapper.checkXfer(&second), NIXL_IN_PROG);
+    EXPECT_EQ(wrapper.checkXfer(&second), NIXL_IN_PROG);
+    EXPECT_EQ(wrapper.checkXfer(&second), NIXL_ERR_BACKEND);
+    EXPECT_EQ(wrapper.checkXfer(&third), NIXL_SUCCESS);
 }
 
 TEST_F(ForwardingEngineTest, RunsCleanupOnlyForAnInjectedError) {

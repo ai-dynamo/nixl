@@ -162,10 +162,12 @@ public:
 
     nixl_status_t
     checkXfer(nixlBackendReqH *handle) const override {
-        if (const auto status = injectedStatus<backend_method_t::CHECK_XFER>()) {
-            return *status;
+        // A terminal status lets core reuse or release the request.
+        const auto status = engine_->checkXfer(handle);
+        if (status != NIXL_SUCCESS) {
+            return status;
         }
-        return engine_->checkXfer(handle);
+        return injectedStatus<backend_method_t::CHECK_XFER>().value_or(status);
     }
 
     void

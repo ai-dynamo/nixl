@@ -119,7 +119,9 @@ To proxy another backend, name the symlink `libplugin_<backend>.so` and point
 - Each rule fires once, on the configured occurrence. All engines in the process share
   the same counters.
 - The selected call returns the configured status without calling the genuine backend,
-  except for cleanup errors.
+  except for `checkXfer` and cleanup errors.
+- `checkXfer` always polls the genuine backend first. Only `NIXL_SUCCESS` advances
+  the rule counters. The proxy passes through `NIXL_IN_PROG` and backend errors unchanged.
 - An injected error on `deregisterMem`, `disconnect`, or `unloadMD` runs the genuine
   cleanup first, so the resource is released while the caller sees a failure. A non-error
   status skips the cleanup, which simulates a backend that reports cleanup it never did.
@@ -148,9 +150,8 @@ See [fault configuration](fault_config.md) for the rule schema and evaluator, an
 
 ## Limitations
 
-- An injected `checkXfer` status does not stop the genuine transfer, which can still be
-  running. Do not repost that request, because UCX can abort in builds with assertions
-  enabled. Release it and create a new one.
+- An injected `checkXfer` error reports failure after a successful transfer. The
+  destination may already contain the data. To fail before submission, use `postXfer`.
 - The proxy copies the genuine engine's initialization error, type, parameters, and
   capabilities at construction. It does not expose telemetry events that the genuine
   engine adds.
