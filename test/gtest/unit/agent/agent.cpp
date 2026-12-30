@@ -1475,7 +1475,7 @@ namespace agent {
         const nixlBackendTraceSink *sink = traceSink();
         ASSERT_NE(sink, nullptr);
         std::optional<nixl::trace::TraceIdentity> sent;
-        EXPECT_CALL(engine, genNotif)
+        EXPECT_CALL(engine, genNotif(testing::_, testing::_))
             .WillOnce(testing::Invoke([&sent, sink](const std::string &, const std::string &) {
                 if (const nixl::trace::TraceIdentity *identity = sink->currentIdentity()) {
                     sent = *identity;
@@ -1504,7 +1504,7 @@ namespace agent {
         const nixlBackendTraceSink *sink = traceSink();
         ASSERT_NE(sink, nullptr);
         bool sampled = true;
-        EXPECT_CALL(engine, genNotif)
+        EXPECT_CALL(engine, genNotif(testing::_, testing::_))
             .WillOnce(testing::Invoke([&sampled, sink](const std::string &, const std::string &) {
                 const nixl::trace::TraceIdentity *identity = sink->currentIdentity();
                 sampled = (identity != nullptr) && identity->context.sampled();
@@ -1522,7 +1522,7 @@ namespace agent {
         const nixlBackendTraceSink *sink = traceSink();
         ASSERT_NE(sink, nullptr);
         bool scoped = true;
-        EXPECT_CALL(engine, genNotif)
+        EXPECT_CALL(engine, genNotif(testing::_, testing::_))
             .WillOnce(testing::Invoke([&scoped, sink](const std::string &, const std::string &) {
                 scoped = sink->currentIdentity() != nullptr;
                 return NIXL_SUCCESS;
@@ -1867,12 +1867,13 @@ namespace agent {
         // Leaves each send in progress, and keeps its callback to complete it later
         void
         holdSends() {
-            ON_CALL(engine(), genNotifWithCallback)
-                .WillByDefault(
-                    [this](const std::string &, const std::string &, nixlBackendReqCallback &cb) {
-                        callbacks_.push_back(&cb);
-                        return NIXL_IN_PROG;
-                    });
+            ON_CALL(engine(), genNotif(testing::_, testing::_, testing::_))
+                .WillByDefault([this](const std::string &,
+                                      const std::string &,
+                                      const nixlBackendNotifParams &params) {
+                    callbacks_.push_back(params.callback);
+                    return NIXL_IN_PROG;
+                });
         }
 
         [[nodiscard]] nixl_status_t
@@ -1923,7 +1924,8 @@ namespace agent {
     }
 
     TEST_F(notifMonitorFixture, SendCompletedAtOnceIsReported) {
-        EXPECT_CALL(engine(), genNotifWithCallback).WillOnce(testing::Return(NIXL_SUCCESS));
+        EXPECT_CALL(engine(), genNotif(testing::_, testing::_, testing::_))
+            .WillOnce(testing::Return(NIXL_SUCCESS));
         ASSERT_EQ(send("msg"), NIXL_SUCCESS);
         EXPECT_EQ(monitor_->waitAll(completions_, std::chrono::milliseconds::zero()), NIXL_SUCCESS);
         EXPECT_THAT(completions_, testing::ElementsAre(notifCompletion(NIXL_SUCCESS)));
@@ -1931,14 +1933,14 @@ namespace agent {
 
     TEST_F(notifMonitorFixture, SendFailedAtOnceIsReturnedAndNotAttached) {
         const gtest::LogIgnoreGuard failed("returned error status");
-        EXPECT_CALL(engine(), genNotifWithCallback)
+        EXPECT_CALL(engine(), genNotif(testing::_, testing::_, testing::_))
             .WillOnce(testing::Return(NIXL_ERR_REMOTE_DISCONNECT));
         EXPECT_EQ(send("msg"), NIXL_ERR_REMOTE_DISCONNECT);
         EXPECT_EQ(monitor_->size(), 0u);
     }
 
     TEST_F(notifMonitorFixture, SendThatThrowsDoesNotHoldBackLaterOnes) {
-        EXPECT_CALL(engine(), genNotifWithCallback)
+        EXPECT_CALL(engine(), genNotif(testing::_, testing::_, testing::_))
             .WillOnce(testing::Throw(std::bad_alloc()))
             .WillOnce(testing::Return(NIXL_SUCCESS));
         EXPECT_THROW((void)send("thrown"), std::bad_alloc);
@@ -1949,8 +1951,9 @@ namespace agent {
     }
 
     TEST_F(notifMonitorFixture, SendWithoutMonitorKeepsThePlainPath) {
-        EXPECT_CALL(engine(), genNotifWithCallback).Times(0);
-        EXPECT_CALL(engine(), genNotif).WillOnce(testing::Return(NIXL_SUCCESS));
+        EXPECT_CALL(engine(), genNotif(testing::_, testing::_, testing::_)).Times(0);
+        EXPECT_CALL(engine(), genNotif(testing::_, testing::_))
+            .WillOnce(testing::Return(NIXL_SUCCESS));
         EXPECT_EQ(agent_->genNotif(local_agent_name, "msg"), NIXL_SUCCESS);
         EXPECT_EQ(monitor_->size(), 0u);
     }
@@ -2062,7 +2065,7 @@ namespace agent {
         nixl_opt_args_t params;
         params.monitor = &foreign;
         const gtest::LogIgnoreGuard rejected("completion monitor belongs to a different agent");
-        EXPECT_CALL(engine(), genNotifWithCallback).Times(0);
+        EXPECT_CALL(engine(), genNotif(testing::_, testing::_, testing::_)).Times(0);
         EXPECT_EQ(agent_->genNotif(local_agent_name, "msg", &params), NIXL_ERR_INVALID_PARAM);
         EXPECT_EQ(foreign.size(), 0u);
     }
@@ -2079,8 +2082,8 @@ namespace agent {
     TEST_F(notifMonitorWithoutCompletionFixture, BackendWithoutCompletionIsNotSupported) {
         const gtest::LogIgnoreGuard unsupported("does not support completion monitors");
         const gtest::LogIgnoreGuard failed("returned error status NIXL_ERR_NOT_SUPPORTED");
-        EXPECT_CALL(engine(), genNotifWithCallback).Times(0);
-        EXPECT_CALL(engine(), genNotif).Times(0);
+        EXPECT_CALL(engine(), genNotif(testing::_, testing::_, testing::_)).Times(0);
+        EXPECT_CALL(engine(), genNotif(testing::_, testing::_)).Times(0);
         EXPECT_EQ(send("msg"), NIXL_ERR_NOT_SUPPORTED);
         EXPECT_EQ(monitor_->size(), 0u);
     }

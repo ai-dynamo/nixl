@@ -920,19 +920,19 @@ nixlUcxEngine::getNotifs(notif_list_t &notif_list) {
 
 nixl_status_t
 nixlUcxEngine::genNotif(const std::string &remote_agent, const std::string &msg) const {
-    const nixl_status_t ret = notifSendPriv(remote_agent, msg, nullptr);
-    if (ret == NIXL_IN_PROG) {
-        return NIXL_SUCCESS;
-    }
-    return ret;
+    return genNotif(remote_agent, msg, nixlBackendNotifParams{});
 }
 
 nixl_status_t
-nixlUcxEngine::genNotifWithCallback(const std::string &remote_agent,
-                                    const std::string &msg,
-                                    nixlBackendReqCallback &callback) const {
+nixlUcxEngine::genNotif(const std::string &remote_agent,
+                        const std::string &msg,
+                        const nixlBackendNotifParams &params) const {
     // sendAm calls back only for a send it leaves in progress, which matches the contract
-    return notifSendPriv(remote_agent, msg, &callback);
+    const nixl_status_t ret = notifSendPriv(remote_agent, msg, params.callback);
+    if ((ret == NIXL_IN_PROG) && (params.callback == nullptr)) {
+        return NIXL_SUCCESS;
+    }
+    return ret;
 }
 
 nixl_status_t

@@ -1473,7 +1473,9 @@ nixlAgent::genNotif(const std::string &remote_agent,
         notif->keepUntilCompleted(notif);
         nixl_status_t status;
         try {
-            status = eng.genNotifWithCallback(remote_agent, msg, *notif);
+            nixlBackendNotifParams params;
+            params.callback = notif.get();
+            status = eng.genNotif(remote_agent, msg, params);
         }
         catch (...) {
             // A backend throws only before the send starts, so nothing will call back.

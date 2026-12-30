@@ -200,9 +200,9 @@ public:
     nixl_status_t
     genNotif(const std::string &remote_agent, const std::string &msg) const override;
     nixl_status_t
-    genNotifWithCallback(const std::string &remote_agent,
-                         const std::string &msg,
-                         nixlBackendReqCallback &callback) const override;
+    genNotif(const std::string &remote_agent,
+             const std::string &msg,
+             const nixlBackendNotifParams &params) const override;
 
     nixl_status_t
     prepMemView(const nixl_remote_meta_dlist_t &,
