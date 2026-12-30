@@ -65,9 +65,9 @@ nixl_absl_lib = cpp.find_library('nixl_absl', dirs: [nixl_lib_path], required: f
 if nixl_absl_lib.found()
     absl_log_dep = declare_dependency(
         dependencies: nixl_absl_lib,
-        include_directories: subproject('abseil-cpp').get_variable('absl_include_dir'))
+        include_directories: include_directories(nixl_path / 'include/nixl_absl'))
 else
-    absl_log_dep = dependency('absl_log', allow_fallback: false)
+    absl_log_dep = dependency('absl_log')
 endif
 
 # CUDA (always probed; independent of ROCm)

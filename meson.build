@@ -666,6 +666,13 @@ if absl_use_subproject
       link_whole: absl_static_libs,
       link_with: abseil_proj.get_variable('absl_synchronization_lib'),
       install: true)
+  # Abseil is not part of the public NIXL API, but nixlbench builds against a NIXL
+  # install and uses nixl_log.h, which needs the headers of the bundled Abseil.
+  # Install them in a private directory that is not in the NIXL include path.
+  if get_option('install_headers')
+    install_subdir('subprojects/abseil-cpp-' + abseil_proj.get_variable('absl_log_dep').version() / 'absl',
+                   install_dir: prefix_inc / 'nixl_absl')
+  endif
   absl_dep = declare_dependency(
       include_directories: abseil_proj.get_variable('absl_include_dir'),
       link_with: nixl_absl_lib)
