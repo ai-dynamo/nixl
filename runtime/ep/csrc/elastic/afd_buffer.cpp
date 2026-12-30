@@ -213,13 +213,14 @@ OptionalEvent AFDBuffer::combine_send(const torch::Tensor& x, const torch::Tenso
 
 CombineOutput AFDBuffer::combine_recv(const torch::Tensor& topk_idx, const torch::Tensor& psum, const torch::Tensor& forward,
                                       const torch::Tensor& linked_list, int bucket, bool expanded,
-                                      const OptionalTensor& bias_0, const OptionalTensor& bias_1, const StreamOptions& streams) const {
+                                      const OptionalTensor& bias_0, const OptionalTensor& bias_1, const StreamOptions& streams,
+                                      const OptionalTensor& out) const {
     require_role(AFDRole::Attention);
     return run_combine({.direction = adaptive::kRecv, .hidden = config.shape.hidden, .num_topk = config.shape.num_topk,
                         .num_max_tokens_per_rank = bucket, .send_offset = send_offset(bucket, false), .streams = streams,
                         .combined_topk_idx = topk_idx, .psum_num_recv_tokens_per_scaleup_rank = psum,
                         .token_metadata_at_forward = forward, .channel_linked_list = linked_list,
-                        .bias_0 = bias_0, .bias_1 = bias_1, .recv_count_is_exact = true, .use_expanded_layout = expanded});
+                        .bias_0 = bias_0, .bias_1 = bias_1, .out = out, .recv_count_is_exact = true, .use_expanded_layout = expanded});
 }
 
 }  // namespace nixl::runtime::ep::elastic

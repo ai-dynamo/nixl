@@ -925,7 +925,8 @@ CombineOutput BufferBase::run_combine(const CombineRequest& request) const {
         // The epilogue writes dense BF16 rows into the destination.
         EP_HOST_ASSERT(out->dim() == 2);
         EP_HOST_ASSERT(out->size(0) == num_combined_tokens and out->size(1) == hidden);
-        EP_HOST_ASSERT(out->device() == x.device() and out->is_contiguous());
+        const auto& reference = direction == kRecv ? combined_topk_idx : x;
+        EP_HOST_ASSERT(out->device() == reference.device() and out->is_contiguous());
         EP_HOST_ASSERT(out->scalar_type() == torch::kBFloat16);
         // The raw write must agree with how PyTorch reads the stored values.
         EP_HOST_ASSERT(not out->is_neg());

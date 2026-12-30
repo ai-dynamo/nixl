@@ -160,6 +160,11 @@ Attention ranks call `dispatch_send` with tokens and routes, then use its handle
 in `output, event = buffer.combine_recv(handle)`. FFN ranks call `dispatch_recv`,
 apply routing weights to their expert outputs, and return BF16 replies with `combine_send`.
 
+To reuse output storage, call `buffer.combine_recv(handle, out=destination)`.
+Supply a contiguous, 16-byte-aligned BF16 tensor on the same GPU as `handle.topk_idx`.
+Its shape is `[num_tokens, hidden]` in the original Attention token order, even for
+expanded dispatch. With asynchronous combine, wait on the event before reading or reusing it.
+
 In direct AFD, dispatch writes to FFNs and combine writes to Attention ranks.
 The first combine immediately following dispatch can skip READY at any batch
 size. Consecutive combines and intervening barriers restore the handshake.

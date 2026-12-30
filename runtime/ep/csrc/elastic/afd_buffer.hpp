@@ -35,7 +35,8 @@ public:
                                bool recv_count_is_exact, int bucket, const StreamOptions& streams, bool expanded) const;
     CombineOutput combine_recv(const torch::Tensor& topk_idx, const torch::Tensor& psum, const torch::Tensor& forward,
                                const torch::Tensor& linked_list, int bucket, bool expanded,
-                               const OptionalTensor& bias_0, const OptionalTensor& bias_1, const StreamOptions& streams) const;
+                               const OptionalTensor& bias_0, const OptionalTensor& bias_1, const StreamOptions& streams,
+                               const OptionalTensor& out) const;
 
 private:
     struct Options {

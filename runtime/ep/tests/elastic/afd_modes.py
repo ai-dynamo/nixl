@@ -90,7 +90,7 @@ def check_afd_modes(buf, rank, workers, hidden, experts, fp8):
             if mode.asynchronous:
                 event.current_stream_wait()
 
-        def forward(sync=False):
+        def forward(sync=False, out=None):
             if source:
                 if not mode.previous:
                     wire.copy_(x)
@@ -110,8 +110,12 @@ def check_afd_modes(buf, rank, workers, hidden, experts, fp8):
                     ids.fill_(-1)
                 if mode.biases and not mode.before_epilogue:
                     biases[0].copy_(x)
-                result, event = buf.combine_recv(handle, bias=bias, **streams(True))
+                result, event = buf.combine_recv(
+                    handle, bias=bias, out=out, **streams(True)
+                )
                 wait(event)
+                if out is not None:
+                    assert result.data_ptr() == out.data_ptr()
                 if mode.copy:
                     ids.copy_(original_ids)
                 return result
@@ -162,14 +166,15 @@ def check_afd_modes(buf, rank, workers, hidden, experts, fp8):
 
         # Host counts and the variable-length deterministic sort stay outside capture.
         buf.deterministic = True
-        check(forward(sync=True))
+        check(forward(sync=True, out=torch.empty_like(x) if source else None))
         buf.deterministic = False
         check(forward())
         torch.cuda.synchronize()
         dist.barrier()
         graph = torch.cuda.CUDAGraph()
+        graph_out = torch.empty_like(x) if source else None
         with torch.cuda.graph(graph):
-            captured = forward()
+            captured = forward(out=graph_out)
         dist.barrier()
         for value in (rank + 2, rank + 1):
             x.fill_(value)

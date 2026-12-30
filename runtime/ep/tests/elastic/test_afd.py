@@ -461,6 +461,22 @@ def make_cohort(rank, size):
     return NixlBootstrap(store, rank, size)
 
 
+def check_invalid_combine_outputs(buf, handle, x):
+    # Each rejection must happen before launching communication for this handle.
+    misaligned = x.new_empty((x.numel() + 1,))[1:].view_as(x)
+    for out in (
+        x.flatten(),
+        x[:-1],
+        x.new_empty(x.shape, dtype=torch.float32),
+        x.new_empty(x.shape, device="cpu"),
+        x.new_empty((HIDDEN, len(x))).t(),
+        x._neg_view(),
+        misaligned,
+    ):
+        with TestCase().assertRaisesRegex(RuntimeError, "out->"):
+            buf.combine_recv(handle, out=out)
+
+
 def run(rank, layout, weighted):
     cohort = make_cohort(rank, len(layout))
     attention = [r for r, role in enumerate(layout) if role == "A"]
@@ -511,6 +527,8 @@ def run(rank, layout, weighted):
                     weights if weighted and r != 5 else None,
                     num_max_tokens_per_rank=bucket,
                 )
+                if r == 1 and layout == "AF" and weighted:
+                    check_invalid_combine_outputs(buf, handle, x)
                 if r == 4 and rank == attention[-1]:
                     time.sleep(0.1)
                 assert handle.num_max_tokens_per_rank == bucket
