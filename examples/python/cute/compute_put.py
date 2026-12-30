@@ -80,6 +80,7 @@ def compute_and_put(
     cute.arch.sync_threads()  # All producers finish before the cooperative PUT.
     # One cooperative operation: every participant uses the leader's request.
     request = requests.iterator.toint()
+    op_request = 0 if cutlass.const_expr(flags & device.DEFER) else request
     block_status = None
     if cutlass.const_expr(level == device.BLOCK):
         block_status = cute.make_tensor(cute.arch.alloc_smem(cutlass.Int32, 1), (1,))
@@ -88,7 +89,7 @@ def compute_and_put(
         local,
         remote,
         count * 4,
-        0 if cutlass.const_expr(flags & device.DEFER) else request,
+        op_request,
         local_index=1,
         remote_index=1,
         local_offset=4,
@@ -106,7 +107,7 @@ def compute_and_put(
         result = device.atomic_add(
             7,
             remote,
-            0 if cutlass.const_expr(flags & device.DEFER) else request,
+            op_request,
             index=0,
             offset=8,
             channel=channel,
