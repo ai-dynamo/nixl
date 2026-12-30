@@ -94,6 +94,7 @@ class nixlBackendInitParams {
         bool enableTelemetry_ = false;
         nixlBackendTraceSink *traceSink = nullptr;
         const nixlBackendNotifSink *notifSink = nullptr;
+        nixl_backend_capability_t excludeCaps = nixl_backend_capability_t::NONE;
 };
 
 // Pure virtual class to have a common pointer type

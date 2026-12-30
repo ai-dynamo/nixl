@@ -235,6 +235,21 @@ def test_backend_capabilities(one_agent, backend_name):
     assert set(expected.get(backend_name, [])) <= set(capabilities)
 
 
+def test_exclude_capabilities(one_empty_agent, backend_name):
+    if backend_name == "POSIX":
+        pytest.skip("POSIX has only LOCAL")
+    one_empty_agent.create_backend(backend_name, exclude_capabilities=["LOCAL"])
+    capabilities = one_empty_agent.get_backend_capabilities(backend_name)
+    assert capabilities and "LOCAL" not in capabilities
+
+
+def test_exclude_unknown_capability(one_empty_agent, backend_name):
+    with pytest.raises(bindings.nixlInvalidParamError):
+        one_empty_agent.create_backend(
+            backend_name, exclude_capabilities=["NOT_A_CAPABILITY"]
+        )
+
+
 def test_invalid_backend_name_creation(one_agent):
     # "UVX" is a typo for "UCX"
     with pytest.raises(bindings.nixlNotFoundError):
