@@ -155,7 +155,8 @@ public:
         size_t incomplete_reqs = 0;
         nixl_status_t out_ret = NIXL_SUCCESS;
         for (nixlUcxReq req : requests_) {
-            const nixl_status_t ret = nixl::ucx::ucsToNixlStatus(ucp_request_check_status(req));
+            const ucs_status_t ucs_status = ucp_request_check_status(req);
+            const nixl_status_t ret = nixl::ucx::ucsToNixlStatus(ucs_status);
             if (ret == NIXL_SUCCESS) [[likely]] {
                 worker_->reqRelease(req);
             } else if (ret == NIXL_IN_PROG) {
@@ -168,7 +169,7 @@ public:
             } else {
                 NIXL_ERROR << "request handle " << this
                            << ": UCX completed the endpoint flush while the data request"
-                           << " failed with " << nixlEnumStrings::statusStr(ret);
+                           << " failed with status " << ucs_status_string(ucs_status);
                 requests_[incomplete_reqs++] = req;
                 out_ret = checkConnection(ret);
             }
