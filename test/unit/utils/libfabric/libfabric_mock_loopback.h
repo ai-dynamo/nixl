@@ -47,6 +47,7 @@
 #include <deque>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 #include <rdma/fi_errno.h>
 
@@ -79,6 +80,26 @@ struct Ep {
     std::deque<PostedRecv> recvs;
 };
 
+// A write held back by defer_writes: its data, local and remote completions are applied together
+// by mock_loopback_release_writes().
+struct DeferredWrite {
+    void *dst;
+    std::vector<uint8_t> data; // source bytes as they were at post time
+    fid_cq *src_cq;
+    CqEntry local;
+    fid_cq *dst_cq; // nullptr without FI_REMOTE_CQ_DATA
+    CqEntry remote;
+};
+
+// A NOTIFICATION send held back by defer_notifications: the sender already has its successful
+// send completion; mock_loopback_release_notifications() delivers it to the receiver.
+struct DeferredSend {
+    Ep *dst;
+    std::vector<uint8_t> data;
+    uint64_t imm;
+    fi_addr_t src_addr;
+};
+
 struct State {
     std::mutex mutex;
     std::unordered_map<fid_cq *, Cq> cqs;
@@ -103,6 +124,35 @@ struct State {
     bool hold_timed_out = false;
     std::chrono::steady_clock::time_point hold_start{};
     bool holding = false;
+
+    // When set, writes are queued instead of executed, while sends still go through at once. This
+    // models an out-of-order fabric (EFA) on which a small notification reaches the target before
+    // the data of the writes posted ahead of it.
+    bool defer_writes = false;
+    std::deque<DeferredWrite> deferred;
+
+    // Post-time failures, as a provider returning an error from the call itself (not a CQ error):
+    // fi_writemsg returns -FI_EIO for the post_error_write_index-th write with remote CQ data
+    // since the last mock_loopback_arm_post_errors() (0-based; -1: never), and fi_senddata returns
+    // -FI_EIO for the next fail_notification_sends NOTIFICATION messages.
+    long post_error_write_index = -1;
+    long fail_notification_sends = 0;
+    long post_errors = 0;
+
+    // NOTIFICATION faults armed by mock_loopback_arm_notif_faults(). The first notif_skip
+    // NOTIFICATION sends go through untouched, then fail_notification_sends (above) fail at the
+    // call, then cq_fail_notification_sends complete with a CQ error: delivered to the receiver
+    // first when cq_fail_delivers (the message arrived, the ack did not), else lost.
+    long notif_skip = 0;
+    long cq_fail_notification_sends = 0;
+    bool cq_fail_delivers = false;
+    long notif_cq_errors = 0;
+
+    // When set, NOTIFICATION sends complete at once on the sender but reach the receiver only on
+    // mock_loopback_release_notifications(): a fragment that arrives late, after messages sent
+    // after it.
+    bool defer_notifications = false;
+    std::deque<DeferredSend> deferred_sends;
 };
 
 static State &
@@ -320,14 +370,67 @@ epSenddata(struct fid_ep *ep,
         s.hold_notification = false;
     }
 
+    const bool is_notif = NIXL_GET_MSG_TYPE_FROM_IMM(data) == NIXL_LIBFABRIC_MSG_NOTIFICTION;
+    // Decide this message's fault first, and commit it only once the send goes ahead: a send
+    // retried after -FI_EAGAIN must meet the same fault, not skip it or take the next one's
+    enum class Fault { none, skip, sync_fail, cq_fail };
+    Fault fault = Fault::none;
+    if (is_notif) {
+        if (s.notif_skip > 0) {
+            fault = Fault::skip;
+        } else if (s.fail_notification_sends > 0) {
+            fault = Fault::sync_fail;
+        } else if (s.cq_fail_notification_sends > 0) {
+            fault = Fault::cq_fail;
+        }
+    }
+    if (fault == Fault::sync_fail) {
+        --s.fail_notification_sends;
+        ++s.post_errors;
+        return -FI_EIO;
+    }
+
     Ep &src = s.eps[ep];
     Ep *dst = findEpByAddr(s, dest_addr);
     if (!dst || !dst->cq || !src.cq) {
         return -FI_EINVAL;
     }
-    if (dst->recvs.empty()) {
+    const bool cq_fail = fault == Fault::cq_fail;
+    // Not delivered now: lost with its CQ error, or held for a later release
+    const bool held = is_notif && !cq_fail && s.defer_notifications;
+    const bool deliver_now = !held && (!cq_fail || s.cq_fail_delivers);
+    if (deliver_now && dst->recvs.empty()) {
         return -FI_EAGAIN; // receiver not ready, the caller retries like on RNR
     }
+    if (fault == Fault::skip) {
+        --s.notif_skip;
+    } else if (cq_fail) {
+        --s.cq_fail_notification_sends;
+        ++s.notif_cq_errors;
+    }
+
+    CqEntry tx;
+    tx.entry.op_context = context;
+    tx.entry.flags = FI_MSG | FI_SEND;
+    tx.entry.len = len;
+    if (cq_fail) {
+        tx.is_error = true;
+        tx.err.op_context = context;
+        tx.err.flags = FI_MSG | FI_SEND;
+        tx.err.len = len;
+        tx.err.err = FI_EIO;
+        tx.err.prov_errno = FI_EIO;
+    }
+    if (!deliver_now) {
+        if (held) {
+            const auto *p = static_cast<const uint8_t *>(buf);
+            s.deferred_sends.push_back(
+                {dst, std::vector<uint8_t>(p, p + len), data, addrOfName(src.name)});
+        }
+        push(s, src.cq, tx);
+        return 0;
+    }
+
     PostedRecv recv = dst->recvs.front();
     if (len > recv.len) {
         return -FI_ETRUNC;
@@ -343,11 +446,6 @@ epSenddata(struct fid_ep *ep,
     rx.entry.data = data;
     rx.src_addr = addrOfName(src.name);
     push(s, dst->cq, rx);
-
-    CqEntry tx;
-    tx.entry.op_context = context;
-    tx.entry.flags = FI_MSG | FI_SEND;
-    tx.entry.len = len;
     push(s, src.cq, tx);
     return 0;
 }
@@ -364,6 +462,12 @@ epWritemsg(struct fid_ep *ep, const struct fi_msg_rma *msg, uint64_t flags) {
     }
     const size_t len = msg->msg_iov[0].iov_len;
     const bool remote_cq_data = flags & FI_REMOTE_CQ_DATA;
+
+    if (remote_cq_data && s.writes_seen == s.post_error_write_index) {
+        s.post_error_write_index = -1;
+        ++s.post_errors;
+        return -FI_EIO;
+    }
 
     bool fail = false;
     if (remote_cq_data) {
@@ -384,6 +488,22 @@ epWritemsg(struct fid_ep *ep, const struct fi_msg_rma *msg, uint64_t flags) {
         local.err.err = FI_EIO;
         local.err.prov_errno = FI_EIO;
         push(s, src.cq, local);
+        return 0;
+    }
+
+    if (s.defer_writes) {
+        DeferredWrite w;
+        w.dst = reinterpret_cast<void *>(msg->rma_iov[0].addr);
+        const auto *p = static_cast<const uint8_t *>(msg->msg_iov[0].iov_base);
+        w.data.assign(p, p + len);
+        w.src_cq = src.cq;
+        w.local = local;
+        w.dst_cq = remote_cq_data ? dst->cq : nullptr;
+        w.remote.entry.flags = FI_RMA | FI_REMOTE_WRITE | FI_REMOTE_CQ_DATA;
+        w.remote.entry.len = len;
+        w.remote.entry.data = msg->data;
+        w.remote.src_addr = addrOfName(src.name);
+        s.deferred.push_back(std::move(w));
         return 0;
     }
 
@@ -461,6 +581,122 @@ mock_loopback_settled() {
     auto &s = mock_loopback::state();
     std::lock_guard<std::mutex> lock(s.mutex);
     return mock_loopback::allCqsSettled(s);
+}
+
+// Make the write_index-th write with remote CQ data from now on (0-based; -1: none) fail to post,
+// and the next notification_sends NOTIFICATION messages fail to send, both with -FI_EIO returned by
+// the call. Also clears the write counter and post_errors.
+[[maybe_unused]] static void
+mock_loopback_arm_post_errors(long write_index, long notification_sends) {
+    auto &s = mock_loopback::state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.writes_seen = 0;
+    s.post_error_write_index = write_index;
+    s.fail_notification_sends = notification_sends;
+    s.post_errors = 0;
+}
+
+// NOTIFICATION faults: let the next skip NOTIFICATION sends through, then fail sync_fail at the
+// call (-FI_EIO), then complete cq_fail with a CQ error, delivering them to the receiver first if
+// cq_fail_delivers. Also clears the counter read by mock_loopback_notif_cq_errors().
+[[maybe_unused]] static void
+mock_loopback_arm_notif_faults(long skip, long sync_fail, long cq_fail, bool cq_fail_delivers) {
+    auto &s = mock_loopback::state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.notif_skip = skip;
+    s.fail_notification_sends = sync_fail;
+    s.cq_fail_notification_sends = cq_fail;
+    s.cq_fail_delivers = cq_fail_delivers;
+    s.notif_cq_errors = 0;
+}
+
+[[maybe_unused]] static long
+mock_loopback_notif_cq_errors() {
+    auto &s = mock_loopback::state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return s.notif_cq_errors;
+}
+
+// Hold NOTIFICATION sends from now on (see State::defer_notifications); false stops holding new
+// ones. Held sends stay held until mock_loopback_release_notifications().
+[[maybe_unused]] static void
+mock_loopback_defer_notifications(bool on) {
+    auto &s = mock_loopback::state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.defer_notifications = on;
+}
+
+// Deliver every held NOTIFICATION send to its receiver. Returns how many were delivered.
+[[maybe_unused]] static size_t
+mock_loopback_release_notifications() {
+    auto &s = mock_loopback::state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    size_t n = 0;
+    while (!s.deferred_sends.empty() && !s.deferred_sends.front().dst->recvs.empty()) {
+        mock_loopback::DeferredSend d = std::move(s.deferred_sends.front());
+        s.deferred_sends.pop_front();
+        mock_loopback::PostedRecv recv = d.dst->recvs.front();
+        d.dst->recvs.pop_front();
+        const size_t len = std::min(d.data.size(), recv.len);
+        memcpy(recv.buf, d.data.data(), len);
+        mock_loopback::CqEntry rx;
+        rx.entry.op_context = recv.context;
+        rx.entry.flags = FI_MSG | FI_RECV | FI_REMOTE_CQ_DATA;
+        rx.entry.len = len;
+        rx.entry.buf = recv.buf;
+        rx.entry.data = d.imm;
+        rx.src_addr = d.src_addr;
+        if (s.cqs.count(d.dst->cq)) {
+            mock_loopback::push(s, d.dst->cq, rx);
+        }
+        ++n;
+    }
+    return n;
+}
+
+[[maybe_unused]] static long
+mock_loopback_post_errors() {
+    auto &s = mock_loopback::state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return s.post_errors;
+}
+
+// Queue writes from now on instead of executing them (see State::defer_writes); false stops
+// queueing new ones. Queued writes stay queued until mock_loopback_release_writes().
+[[maybe_unused]] static void
+mock_loopback_defer_writes(bool on) {
+    auto &s = mock_loopback::state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.defer_writes = on;
+}
+
+[[maybe_unused]] static size_t
+mock_loopback_deferred_writes() {
+    auto &s = mock_loopback::state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return s.deferred.size();
+}
+
+// Apply every queued write in order: copy its data, then queue its remote and local completions.
+// Returns how many were released.
+[[maybe_unused]] static size_t
+mock_loopback_release_writes() {
+    auto &s = mock_loopback::state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    size_t n = 0;
+    while (!s.deferred.empty()) {
+        mock_loopback::DeferredWrite w = std::move(s.deferred.front());
+        s.deferred.pop_front();
+        memcpy(w.dst, w.data.data(), w.data.size());
+        if (w.dst_cq && s.cqs.count(w.dst_cq)) {
+            mock_loopback::push(s, w.dst_cq, w.remote);
+        }
+        if (s.cqs.count(w.src_cq)) {
+            mock_loopback::push(s, w.src_cq, w.local);
+        }
+        ++n;
+    }
+    return n;
 }
 
 #endif // NIXL_TEST_UNIT_UTILS_LIBFABRIC_LIBFABRIC_MOCK_LOOPBACK_H

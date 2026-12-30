@@ -645,12 +645,12 @@ public:
     setXferIdCallback(std::function<void(uint64_t, uint32_t)> callback);
 
     /** Set callback for transfer-error messages from an initiator.
-     *  Signature: (xfer_id, sender_agent_idx_in_our_table, final_completions).
+     *  Signature: (xfer_id, sender_agent_idx_in_our_table, final_completions, flags).
      *  Called on receipt of a NIXL_LIBFABRIC_MSG_XFER_ERROR control message, which tells us that
      *  the transfer failed on the initiator and that only final_completions of its writes will
-     *  ever arrive. */
+     *  ever arrive. flags holds NIXL_XFER_ERROR_FLAG_* bits. */
     void
-    setXferErrorCallback(std::function<void(uint16_t, uint32_t, uint32_t)> callback);
+    setXferErrorCallback(std::function<void(uint32_t, uint32_t, uint32_t, uint32_t)> callback);
 
     // Optimized resource management methods
     /** Allocate control request with size validation */
@@ -718,7 +718,7 @@ private:
     std::function<void(const std::string &, uint32_t)> notificationCallback;
     std::function<void(uint64_t, uint32_t)> xferIdCallback;
     std::function<void(const std::string &)> handshakeCallback;
-    std::function<void(uint16_t, uint32_t, uint32_t)> xferErrorCallback;
+    std::function<void(uint32_t, uint32_t, uint32_t, uint32_t)> xferErrorCallback;
 
     // fi_addr_t -> local agent index, indexed directly by fi_addr_t (dense, as the AV is
     // FI_AV_TABLE). Written at connection setup, read on the completion path.

@@ -430,7 +430,7 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
     const std::vector<uint64_t> &remote_keys,
     const std::vector<size_t> &remote_selected_endpoints,
     const std::unordered_map<size_t, std::vector<fi_addr_t>> &dest_addrs,
-    uint16_t xfer_id,
+    uint32_t xfer_id,
     std::function<void(nixl_status_t)> completion_callback,
     size_t &submitted_count_out,
     int desc_idx,
@@ -700,7 +700,7 @@ nixlLibfabricRailManager::discardWriteBatch(nixlLibfabricWriteBatch &batch) {
 
 void
 nixlLibfabricRailManager::deferTransferRequest(nixlLibfabricReq::OpType op_type,
-                                               uint16_t xfer_id,
+                                               uint32_t xfer_id,
                                                uint64_t fi_flags,
                                                fi_addr_t dest_addr,
                                                int device_id,

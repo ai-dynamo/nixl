@@ -117,6 +117,12 @@ nixlLibfabricEngine::rejectHandshake(const std::string &peer_agent_name, uint16_
         return;
     }
 
+    // A peer we know now speaks another version: it restarted on a different build. Its pending
+    // entries belong to the old process and can never complete, and the reconnect purge in
+    // handleHandshake is never reached for it, so drop them here. Some would never expire either:
+    // the sweep keeps entries whose notification is complete and only data is missing.
+    purgePendingNotifications(static_cast<uint32_t>(conn->agent_index_));
+
     {
         std::lock_guard<std::mutex> hlk(conn->handshake_mutex_);
         conn->rejected_peer_proto_ver_ = peer_proto_ver;
@@ -217,9 +223,19 @@ nixlLibfabricEngine::handleHandshake(const std::string &raw_payload) {
                     // buffered handshake as part of connection creation.
         }
     } else {
+        bool had_handshake;
         {
             std::lock_guard<std::mutex> hlk(conn->handshake_mutex_);
-            conn->handshake_received_.store(true, std::memory_order_release);
+            had_handshake = conn->handshake_received_.exchange(true, std::memory_order_acq_rel);
+        }
+        // A fresh handshake (has_conn) from a peer we already had one from: it rebuilt its side,
+        // and what it sends from now on starts over. Its pending entries belong to the old side
+        // and can never complete, and its XFER_IDs may come round again soon (a restarted
+        // process starts its counter over), so drop them before any new traffic can match them.
+        // It sends nothing new before our reply below, so no live entry is lost. A first-time
+        // handshake keeps them: the peer may already have sent us data.
+        if (has_conn && had_handshake) {
+            purgePendingNotifications(static_cast<uint32_t>(conn->agent_index_));
         }
         conn->handshake_cv_.notify_all();
         NIXL_INFO << "Handshake stored: peer='" << peer_agent_name
