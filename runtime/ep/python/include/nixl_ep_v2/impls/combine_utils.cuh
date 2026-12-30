@@ -39,7 +39,8 @@ void compute_topk_slots(int (&topk_slot_idx)[kNumValidTopk], uint32_t mask,
     }
 }
 
-template <int kHiddenVec, int kUnrollFactor, int kNumExpectedTopk, bool kBatchRowLoads = false, int kNumValidTopk,
+template <int kHiddenVec, int kUnrollFactor, int kNumExpectedTopk, bool kBatchRowLoads = false,
+          bool kNonCoherent = true, int kNumValidTopk,
           typename vec_t, typename get_src_buffer_ptr_func_t, typename wait_buffer_func_t>
 __device__ __forceinline__
 void combine_reduce(int lane_idx, int (&topk_slot_idx)[kNumValidTopk],
@@ -67,7 +68,7 @@ void combine_reduce(int lane_idx, int (&topk_slot_idx)[kNumValidTopk],
             vec_t values_0[kUnrollFactor] = {};
             #pragma unroll
             for (int j = 0; j < kUnrollFactor; ++ j) {
-                values_0[j] = ptx::ldg_with_gez_pred(
+                values_0[j] = ptx::ldg_with_gez_pred<kNonCoherent>(
                     src_base_ptr_0 + (i * (kUnrollFactor * 32) + j * 32 + lane_idx), slot_0);
             }
 
@@ -77,7 +78,7 @@ void combine_reduce(int lane_idx, int (&topk_slot_idx)[kNumValidTopk],
             const auto src_base_ptr_1 = get_src_buffer_ptr_func(slot_1);
             #pragma unroll
             for (int j = 0; j < kUnrollFactor; ++ j) {
-                values_1[j] = ptx::ldg_with_gez_pred(
+                values_1[j] = ptx::ldg_with_gez_pred<kNonCoherent>(
                     src_base_ptr_1 + (i * (kUnrollFactor * 32) + j * 32 + lane_idx), slot_1);
             }
 
@@ -123,7 +124,7 @@ void combine_reduce(int lane_idx, int (&topk_slot_idx)[kNumValidTopk],
                 #pragma unroll
                 for (int k = 0; k < kNumValidTopk; ++ k) {
                     const auto src_base_ptr = get_src_buffer_ptr_func(topk_slot_idx[k]);
-                    values[k] = ptx::ldg_with_gez_pred(src_base_ptr + i * 32 + lane_idx, topk_slot_idx[k]);
+                    values[k] = ptx::ldg_with_gez_pred<kNonCoherent>(src_base_ptr + i * 32 + lane_idx, topk_slot_idx[k]);
                 }
                 #pragma unroll
                 for (int k = 0; k < kNumValidTopk; ++ k) {
@@ -144,7 +145,7 @@ void combine_reduce(int lane_idx, int (&topk_slot_idx)[kNumValidTopk],
                     vec_t values[kUnrollFactor] = {};
                     #pragma unroll
                     for (int j = 0; j < kUnrollFactor; ++ j) {
-                        values[j] = ptx::ldg_with_gez_pred(
+                        values[j] = ptx::ldg_with_gez_pred<kNonCoherent>(
                             src_base_ptr + (i * (kUnrollFactor * 32) + j * 32 + lane_idx), topk_slot_idx[k]);
                     }
 
