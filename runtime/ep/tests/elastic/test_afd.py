@@ -408,17 +408,29 @@ def check_buffer_api():
 
 def check_connection_records():
     mapping = {0: 0, 1: 1}
-    attention = ("attention", "bf16", False, 192, 24)
-    ffn = ("ffn", "bf16", False, 192, 24)
-    weighted = ("ffn", "bf16", True, 192, 24)
-    for invalid in (("ffn", "bf16", 192, 24), ("ffn", "bf16", 0, 192, 24)):
+    layout = (True, HIDDEN, TOPK, EXPERTS_PER_FFN, BUCKET)
+    attention = ("attention", "bf16", False, 192, 24, *layout)
+    ffn = ("ffn", *attention[1:])
+    for invalid in (ffn[:4], ffn[:5], ("ffn", "bf16", 0, *ffn[3:])):
         with TestCase().assertRaisesRegex(ValueError, "Invalid AFD connection record"):
             _validate_afd_records({0: attention, 1: invalid}, mapping, 1)
     with TestCase().assertRaisesRegex(ValueError, "both attention and FFN"):
         _validate_afd_records({0: attention, 1: attention}, mapping, 1)
     roles = {0: "attention", 1: "ffn"}
+    mismatches = (
+        ("allow_multiple_reduction", False),
+        ("hidden", HIDDEN + 256),
+        ("num_topk", TOPK + 1),
+        ("num_experts_per_rank", EXPERTS_PER_FFN + 1),
+        ("num_max_tokens_per_rank", BUCKET + 1),
+    )
     for width in (1, 2):  # Hybrid and direct.
         assert _validate_afd_records({0: attention, 1: ffn}, mapping, width) == roles
+        for index, (field, value) in enumerate(mismatches, start=5):
+            peer = (*ffn[:index], value, *ffn[index + 1 :])
+            with TestCase().assertRaisesRegex(ValueError, field):
+                _validate_afd_records({0: attention, 1: peer}, mapping, width)
+        weighted = ("ffn", "bf16", True, *ffn[3:])
         with TestCase().assertRaisesRegex(ValueError, "with_weights"):
             _validate_afd_records({0: attention, 1: weighted}, mapping, width)
         with TestCase().assertRaisesRegex(ValueError, "same dispatch format"):
@@ -426,7 +438,7 @@ def check_connection_records():
                 {0: attention, 1: (ffn[0], "fp8", *ffn[2:])}, mapping, width
             )
     for channels, sms in ((144, 24), (192, 32)):
-        records = {0: attention, 1: (*ffn[:3], channels, sms)}
+        records = {0: attention, 1: (*ffn[:3], channels, sms, *layout)}
         with TestCase().assertRaisesRegex(ValueError, "Incompatible hybrid AFD"):
             _validate_afd_records(records, mapping, 1)
         assert _validate_afd_records(records, mapping, 2) == roles
@@ -475,20 +487,23 @@ def make_buffer(
         cohort.barrier("mixed round rejected")
     if buffer_cls is not ep.ElasticBuffer:
         config["with_weights"] = with_weights
-    if reconnect_before_activation and buffer_cls is ep.AFDFFNBuffer:
-        config["with_weights"] = not with_weights
     buf = buffer_cls(**config, **limits)
     if reconnect_before_activation:
-        with TestCase().assertRaisesRegex(ValueError, "with_weights"):
-            buf.connect_ranks(peers)
-        assert not buf.get_connected_ranks()
-        assert not buf.runtime.is_activated
-        # Retry on the same Attention buffer with a matching FFN.
-        if buffer_cls is ep.AFDFFNBuffer:
-            buf.destroy()
-            config["with_weights"] = with_weights
-            buf = buffer_cls(**config, **limits)
-        cohort.barrier("weight mismatch rejected")
+        # Retry each rejected round on the same Attention buffer.
+        for field, value in (
+            ("with_weights", not with_weights),
+            ("allow_multiple_reduction", False),
+        ):
+            candidate = buf
+            if buffer_cls is ep.AFDFFNBuffer:
+                candidate = buffer_cls(**(config | {field: value}), **limits)
+            with TestCase().assertRaisesRegex(ValueError, field):
+                candidate.connect_ranks(peers)
+            assert not candidate.get_connected_ranks()
+            assert not candidate.runtime.is_activated
+            if candidate is not buf:
+                candidate.destroy()
+            cohort.barrier(f"{field} mismatch rejected")
     assert buf.num_bytes == buffer_cls.get_buffer_size_hint(**sizing, **limits)
     if buffer_cls is ep.ElasticBuffer:
         assert isinstance(buf.runtime, ep._C.ElasticBuffer)

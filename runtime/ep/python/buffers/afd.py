@@ -25,13 +25,25 @@ class _AFDRole(str, Enum):
     FFN = "ffn"
 
 
+_AFD_LAYOUT_FIELDS = (
+    "allow_multiple_reduction",
+    "hidden",
+    "num_topk",
+    "num_experts_per_rank",
+    "num_max_tokens_per_rank",
+)
+
+
 def _require_both_roles(roles):
     if set(roles.values()) != set(_AFDRole):
         raise ValueError("AFD requires both attention and FFN endpoints")
 
 
 def _validate_afd_records(peers, mapping, max_positions):
-    if any(len(info) != 5 or type(info[2]) is not bool for info in peers.values()):
+    if any(
+        len(info) != 5 + len(_AFD_LAYOUT_FIELDS) or type(info[2]) is not bool
+        for info in peers.values()
+    ):
         raise ValueError("Invalid AFD connection record")
     roles = {rank: _AFDRole(info[0]) for rank, info in peers.items()}
     _require_both_roles(roles)
@@ -39,9 +51,13 @@ def _validate_afd_records(peers, mapping, max_positions):
         raise ValueError("AFD endpoints must use the same dispatch format")
     if len({info[2] for info in peers.values()}) != 1:
         raise ValueError("AFD endpoints must use the same with_weights setting")
+    for index, field in enumerate(_AFD_LAYOUT_FIELDS, start=5):
+        values = {rank: info[index] for rank, info in peers.items()}
+        if len(set(values.values())) != 1:
+            raise ValueError(f"Incompatible AFD {field} by rank: {values}")
     # Only hybrid dispatch indexes the remote relay inbox by channel.
     if len({mapping[rank] // max_positions for rank in peers}) > 1:
-        layouts = {rank: info[3:] for rank, info in peers.items()}
+        layouts = {rank: info[3:5] for rank, info in peers.items()}
         if len(set(layouts.values())) != 1:
             raise ValueError(
                 f"Incompatible hybrid AFD (dispatch channels, launch SMs) by rank: {layouts}"
@@ -62,6 +78,8 @@ class _AFDBufferBase(_BufferBase):
         self._dispatch_format = dispatch_format
         self._with_weights = with_weights
         self._max_peer_ranks = max_peer_ranks
+        # Compare the settings used to construct the native buffer on every connection round.
+        self._layout = tuple(kwargs[field] for field in _AFD_LAYOUT_FIELDS)
         self._afd_roles: Dict[int, _AFDRole] = {}
         super().__init__(num_zero_copy_slots=0, **kwargs)
 
@@ -147,6 +165,7 @@ class _AFDBufferBase(_BufferBase):
                 self.with_weights,
                 self._afd_dispatch_channels(),
                 self.num_launch_sms,
+                *self._layout,
             ),
             validate=_validate_afd_records,
         )

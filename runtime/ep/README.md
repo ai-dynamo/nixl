@@ -129,10 +129,11 @@ sort received tokens. Replace `use_fp8_dispatch=True` with `dispatch_format="fp8
 If you already specify `afd_dispatch_format`, rename it to `dispatch_format`
 and remove `use_fp8_dispatch`.
 
-Direct AFD serves Attention and FFN ranks within one NVLink domain. All ranks
-must agree on the hidden size, top-k, expert slots per FFN, dispatch format,
-weight mode, reduction setting and maximum token capacity. Call `connect_ranks`
-with every participating peer in the same round. `set_active_ranks` activates
+Direct AFD serves Attention and FFN ranks within one NVLink domain. Call
+`connect_ranks` with every participating peer in the same round. In direct and
+hybrid AFD, it rejects mismatched `hidden`, `num_topk`, `num_experts_per_rank`,
+`dispatch_format`, `with_weights`, `allow_multiple_reduction` or constructor
+`num_max_tokens_per_rank` before native connection. `set_active_ranks` activates
 the connected role roster. For `E = num_experts_per_rank`, the AFD expert ID is
 `ffn_ordinal * E + local_expert_idx`, where FFNs are numbered in ascending
 world-rank order starting at zero. Map model experts to these slots before dispatch.
@@ -168,9 +169,8 @@ Attention ranks call `dispatch_send` with tokens and routes, then use its handle
 in `output, event = buffer.combine_recv(handle)`. FFN ranks call `dispatch_recv`,
 apply routing weights to their expert outputs, and return BF16 replies with `combine_send`.
 
-Set `with_weights` on both AFD constructors. Direct and hybrid `connect_ranks`
-reject mismatched settings before connecting peers. The mode stays fixed for
-the buffer's lifetime. It does not affect `get_buffer_size_hint()`.
+Set `with_weights` on both AFD constructors. The mode stays fixed for the
+buffer's lifetime. It does not affect `get_buffer_size_hint()`.
 
 - With `with_weights=True`, pass a contiguous FP32 `topk_weights` tensor of
   shape `[num_tokens, num_topk]` to every `dispatch_send`. An idle sender passes
