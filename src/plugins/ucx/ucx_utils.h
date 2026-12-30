@@ -18,6 +18,7 @@
 #define NIXL_SRC_UTILS_UCX_UCX_UTILS_H
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -49,6 +50,7 @@ inline constexpr std::string_view nixl_ucx_vram_memtype_hint_param_name = "ucx_v
 inline constexpr std::string_view nixl_ucx_num_device_channels_param_name =
     "ucx_num_device_channels";
 inline constexpr unsigned nixl_ucx_default_num_device_channels = 4;
+inline constexpr std::string_view nixl_ucx_progress_limit_param_name = "ucx_progress_limit_ms";
 inline constexpr std::string_view nixl_ucx_device_api_param_name = "device_api";
 
 namespace nixl::ucx {
@@ -266,7 +268,8 @@ public:
     explicit nixlUcxWorker(
         const nixlUcxContext &,
         ucp_err_handling_mode_t ucp_err_handling_mode = nixl_ucx_default_err_handling_mode,
-        size_t id = 0);
+        size_t id = 0,
+        std::chrono::milliseconds progress_limit = std::chrono::milliseconds::zero());
 
     virtual ~nixlUcxWorker() = default;
 
@@ -291,7 +294,8 @@ public:
     unsigned
     progress();
 
-    void
+    /** Return true if the worker became idle before the progress limit. */
+    bool
     progressLoop();
 
     [[nodiscard]] nixl_status_t
@@ -302,8 +306,9 @@ public:
     void
     reqCancel(nixlUcxReq req);
 
-    [[nodiscard]] nixl_status_t
-    arm() const noexcept;
+    /** Drain and arm the worker for polling, or return false if the limit expired. */
+    [[nodiscard]] bool
+    progressAndArm();
 
     [[nodiscard]] int
     getEfd() const;
@@ -337,6 +342,7 @@ private:
     const std::unique_ptr<ucp_worker, void (*)(ucp_worker *)> worker;
     const ucp_err_handling_mode_t err_handling_mode_;
     const size_t id_;
+    const std::chrono::milliseconds progressLimit_;
 };
 
 std::ostream &

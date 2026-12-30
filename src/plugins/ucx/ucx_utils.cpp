@@ -78,6 +78,7 @@ isFailoverErrHandlingMode(ucp_err_handling_mode_t mode) noexcept {
 get_ucx_backend_common_options() {
     nixl_b_params_t params = {{"ucx_devices", ""}, {"num_workers", "1"}};
 
+    params.emplace(nixl_ucx_progress_limit_param_name, "0");
     params.emplace(nixl_ucx_err_handling_param_name, ucx_err_mode_to_string(ucx_err_mode()));
     params.emplace(nixl_ucx_vram_memtype_hint_param_name,
                    ucx_vram_memtype_hint_to_string(nixl_ucx_vram_memtype_hint_t::AUTO));
@@ -863,11 +864,13 @@ operator<<(std::ostream &os, const nixlUcxWorker &worker) {
 
 nixlUcxWorker::nixlUcxWorker(const nixlUcxContext &ctx,
                              ucp_err_handling_mode_t err_handling_mode,
-                             size_t id)
+                             size_t id,
+                             std::chrono::milliseconds progress_limit)
     : name_(ctx.getName() + ":" + std::to_string(id)),
       worker(createUcpWorker(ctx), &ucp_worker_destroy),
       err_handling_mode_(err_handling_mode),
-      id_(id) {
+      id_(id),
+      progressLimit_(progress_limit) {
     checkThreadMode(ctx);
     NIXL_DEBUG << *this << ": created ucp worker " << worker.get();
 }
@@ -1052,17 +1055,6 @@ nixlUcxWorker::regAmCallback(nixl::ucx::am_cb_op_t msg_id, ucp_am_recv_callback_
  * Data transfer
  * =========================================== */
 
-unsigned
-nixlUcxWorker::progress() {
-    return ucp_worker_progress(worker.get());
-}
-
-void
-nixlUcxWorker::progressLoop() {
-    while (progress() != 0)
-        ;
-}
-
 nixl_status_t
 nixlUcxWorker::test(nixlUcxReq req) {
     if (req == nullptr) {
@@ -1081,11 +1073,6 @@ void
 nixlUcxWorker::reqCancel(nixlUcxReq req) {
     NIXL_DEBUG << *this << ": cancelling request " << req;
     ucp_request_cancel(worker.get(), req);
-}
-
-nixl_status_t
-nixlUcxWorker::arm() const noexcept {
-    return nixl::ucx::ucsToNixlStatus(ucp_worker_arm(worker.get()));
 }
 
 int

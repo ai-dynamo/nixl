@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <exception>
 #include <latch>
 #include <mutex>
@@ -370,8 +371,8 @@ protected:
             } else {
                 NIXL_TRACE << "dedicated " << *this << " waiting for requests";
                 // We need to progress idle worker to terminate closed connections
-                getWorkers().front()->progressLoop();
-                task = queue_.pop(token, std::chrono::seconds(1));
+                const bool idle = getWorkers().front()->progressLoop();
+                task = idle ? queue_.pop(token, std::chrono::seconds(1)) : queue_.tryPop();
             }
 
             if (task != nullptr) {
@@ -419,8 +420,9 @@ public:
     nixlUcxDedicatedWorker(const nixlUcxContext &context,
                            ucp_err_handling_mode_t err_handling_mode,
                            size_t id,
+                           std::chrono::milliseconds progress_limit,
                            nixlUcxEngine *engine)
-        : nixlUcxWorker(context, err_handling_mode, id),
+        : nixlUcxWorker(context, err_handling_mode, id, progress_limit),
           thread_(std::in_place, engine, *this) {}
 
     void
