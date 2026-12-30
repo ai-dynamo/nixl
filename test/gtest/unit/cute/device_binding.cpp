@@ -60,10 +60,11 @@ nixlGpuGetXferStatus(nixlGpuXferStatusH &request) {
 namespace nixl::gpu {
 template<level_t level, exec_mode_t mode>
 nixl_status_t
-flush(const nixlMemViewH &remote, unsigned channel) {
+flush(const nixlMemViewH &remote, unsigned channel, xferStatusH &request) {
     static_assert(mode == exec_mode_t::DYNAMIC);
     last_dst.mvh = remote;
     last_channel = channel;
+    last_request = &request;
     last_level = static_cast<int>(level);
     ++flushes;
     return next_status;
@@ -129,13 +130,16 @@ TEST(CuteDeviceBinding, AtomicForwardsArgumentsAndStatusWithoutPolling) {
 }
 
 TEST(CuteDeviceBinding, FlushForwardsRemoteChannelAndStatus) {
+    nixlGpuXferStatusH request;
+    const auto address = reinterpret_cast<uint64_t>(&request);
     for (int level = 0; level < 3; ++level) {
-        for (auto result : {NIXL_SUCCESS, NIXL_ERR_NOT_SUPPORTED, NIXL_ERR_BACKEND}) {
+        for (auto result : {NIXL_SUCCESS, NIXL_IN_PROG, NIXL_ERR_NOT_SUPPORTED, NIXL_ERR_BACKEND}) {
             next_status = result;
             flushes = 0;
-            EXPECT_EQ(cute_nixl_flush(22, 4, level), result);
+            EXPECT_EQ(cute_nixl_flush(22, 4, address, level), result);
             EXPECT_EQ(last_dst.mvh, reinterpret_cast<nixlMemViewH>(22));
             EXPECT_EQ(last_channel, 4u);
+            EXPECT_EQ(last_request, &request);
             EXPECT_EQ(last_level, level);
             EXPECT_EQ(flushes, 1);
         }
@@ -169,12 +173,14 @@ TEST(CuteDeviceBinding, ProgressPerformsExactlyOneNativePoll) {
 }
 
 TEST(CuteDeviceBinding, NullProgressRequestDoesNotCallBackend) {
-    submits = polls = 0;
+    submits = polls = flushes = 0;
     for (int level : {-1, 0, 1, 2, 3}) {
         EXPECT_EQ(cute_nixl_get_xfer_status(0, level), NIXL_ERR_INVALID_PARAM);
+        EXPECT_EQ(cute_nixl_flush(22, 4, 0, level), NIXL_ERR_INVALID_PARAM);
     }
     EXPECT_EQ(submits, 0);
     EXPECT_EQ(polls, 0);
+    EXPECT_EQ(flushes, 0);
 }
 
 TEST(CuteDeviceBinding, UnsupportedCooperationDoesNotCallBackend) {
@@ -186,7 +192,7 @@ TEST(CuteDeviceBinding, UnsupportedCooperationDoesNotCallBackend) {
                   NIXL_ERR_INVALID_PARAM);
         EXPECT_EQ(cute_nixl_atomic_add(1, 22, 0, 0, 0, 0, address, level), NIXL_ERR_INVALID_PARAM);
         EXPECT_EQ(cute_nixl_get_xfer_status(address, level), NIXL_ERR_INVALID_PARAM);
-        EXPECT_EQ(cute_nixl_flush(22, 4, level), NIXL_ERR_INVALID_PARAM);
+        EXPECT_EQ(cute_nixl_flush(22, 4, address, level), NIXL_ERR_INVALID_PARAM);
     }
     EXPECT_EQ(submits, 0);
     EXPECT_EQ(polls, 0);
