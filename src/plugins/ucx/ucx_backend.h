@@ -23,7 +23,6 @@
 #include <cstring>
 #include <list>
 #include <memory>
-#include <mutex>
 #include <atomic>
 #include <chrono>
 #include <poll.h>
@@ -35,6 +34,7 @@
 
 #include "mem_list.h"
 #include "rkey.h"
+#include "ucx_notif_sends.h"
 #include "ucx_utils.h"
 #include "memory_policy.h"
 
@@ -105,48 +105,6 @@ public:
 private:
     const std::vector<nixl::ucx::rkey> rkeys_;
 };
-
-namespace nixl::ucx {
-// Callbacks of the monitored notifications in flight.
-// UCX can destroy a worker without calling back for its pending sends.
-// The destructor reports those, so it must run after the workers are gone.
-class notifSends {
-public:
-    notifSends() = default;
-    ~notifSends();
-
-    notifSends(const notifSends &) = delete;
-    notifSends &
-    operator=(const notifSends &) = delete;
-
-    // Returns the callback to pass to the send, which removes itself once called
-    [[nodiscard]] nixlBackendReqCallback *
-    add(nixlBackendReqCallback *callback);
-
-    void
-    remove(nixlBackendReqCallback *send);
-
-    [[nodiscard]] bool
-    empty();
-
-private:
-    struct entry final : public nixlBackendReqCallback {
-        entry(notifSends &owner, nixlBackendReqCallback *callback)
-            : owner(owner),
-              callback(callback) {}
-
-        void
-        completed(nixl_status_t status) override;
-
-        notifSends &owner;
-        nixlBackendReqCallback *const callback;
-        std::list<entry>::iterator self;
-    };
-
-    std::mutex mutex_;
-    std::list<entry> entries_;
-};
-} // namespace nixl::ucx
 
 class nixlUcxEngine : public nixlBackendEngine {
 public:

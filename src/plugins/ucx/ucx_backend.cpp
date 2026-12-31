@@ -870,40 +870,6 @@ nixl::ucx::deserializeNotif(const std::string &buffer, nixlBackendTraceSink *sin
     return notif;
 }
 
-nixl::ucx::notifSends::~notifSends() {
-    for (const entry &send : entries_) {
-        send.callback->completed(NIXL_ERR_CANCELED);
-    }
-}
-
-nixlBackendReqCallback *
-nixl::ucx::notifSends::add(nixlBackendReqCallback *callback) {
-    const std::lock_guard lock(mutex_);
-    entry &send = entries_.emplace_back(*this, callback);
-    send.self = std::prev(entries_.end());
-    return &send;
-}
-
-void
-nixl::ucx::notifSends::remove(nixlBackendReqCallback *send) {
-    const std::lock_guard lock(mutex_);
-    entries_.erase(static_cast<entry *>(send)->self);
-}
-
-bool
-nixl::ucx::notifSends::empty() {
-    const std::lock_guard lock(mutex_);
-    return entries_.empty();
-}
-
-void
-nixl::ucx::notifSends::entry::completed(nixl_status_t status) {
-    // Removing this entry destroys it
-    nixlBackendReqCallback *const user_callback = callback;
-    owner.remove(this);
-    user_callback->completed(status);
-}
-
 std::string
 nixlUcxEngine::buildNotif(const std::string &msg, const nixlBackendPostTrace &trace) const {
     // TODO: replace with mpool for performance

@@ -16,8 +16,8 @@
  */
 #include "common.h"
 #include "common/hw_info.h"
-#include "ucx_backend.h"
 #include "ucx_backend_req.h"
+#include "ucx_notif_sends.h"
 #include "ucx_utils.h"
 
 #include <gtest/gtest.h>
