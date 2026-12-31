@@ -19,8 +19,9 @@ import io
 import json
 import logging
 import os
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterable, Optional
 
 import click
 import numpy as np
@@ -51,17 +52,19 @@ def parse_size(nbytes) -> int:
     return int(unit * value)
 
 
+def _parse_matrix_rows(lines: Iterable[str]) -> list[list[int]]:
+    # Most cells repeat a small set of sizes (especially "0"). Bound the cache
+    # for arbitrary user matrices and discard it after parsing this pattern.
+    parse_cell = lru_cache(maxsize=256)(parse_size)
+    return [[parse_cell(value) for value in line.split()] for line in lines]
+
+
 def load_matrix(matrix_file) -> np.ndarray:
     """Load traffic pattern matrix from file"""
     if not os.path.isfile(matrix_file):
         raise FileNotFoundError(f"Matrix file not found: {matrix_file}")
-    matrix = []
     with open(matrix_file, "r") as f:
-        for line in f:
-            row = line.strip().split()
-            matrix.append([parse_size(x) for x in row])
-    mat = np.array(matrix)
-    return mat
+        return np.array(_parse_matrix_rows(f))
 
 
 def load_tp_file(tp_file) -> dict:
@@ -87,7 +90,7 @@ def load_tp_file(tp_file) -> dict:
     """
     if not os.path.isfile(tp_file):
         raise FileNotFoundError(f"Traffic-pattern file not found: {tp_file}")
-    sections: Dict[str, list] = {}
+    sections: Dict[str, list[str]] = {}
     current_section = None
 
     with open(tp_file, "r") as f:
@@ -107,16 +110,16 @@ def load_tp_file(tp_file) -> dict:
                     )
                 sections[current_section] = []
             elif current_section is not None:
-                sections[current_section].append(line.split())
+                sections[current_section].append(line)
             else:
                 # No section header yet -> legacy matrix file
-                sections.setdefault("rdma", []).append(line.split())
+                sections.setdefault("rdma", []).append(line)
 
     result: Dict[str, Any] = {"rdma": None, "read": None, "write": None}
 
     expected_ranks: Optional[int] = None
     if "rdma" in sections:
-        matrix_raw = [[parse_size(x) for x in row] for row in sections["rdma"]]
+        matrix_raw = _parse_matrix_rows(sections["rdma"])
         # Validate rectangular matrix and infer rank count from #columns.
         row_widths = {len(r) for r in matrix_raw}
         if len(row_widths) > 1:
@@ -135,10 +138,10 @@ def load_tp_file(tp_file) -> dict:
 
     if "read" in sections and sections["read"]:
         # Flatten to single list (read section is one row of values)
-        result["read"] = [val for row in sections["read"] for val in row]
+        result["read"] = [val for row in sections["read"] for val in row.split()]
 
     if "write" in sections and sections["write"]:
-        result["write"] = [val for row in sections["write"] for val in row]
+        result["write"] = [val for row in sections["write"] for val in row.split()]
 
     # If we have both an rdma matrix and a read/write list, sizes must agree.
     for section_name in ("read", "write"):
