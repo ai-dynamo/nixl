@@ -51,7 +51,7 @@ protected:
         env_.addVar("UCX_TCP_SNDBUF", "65536");
         env_.addVar("UCX_TCP_RCVBUF", "65536");
         context_ = std::make_unique<nixlUcxContext>(
-            std::vector<std::string>{}, false, 2, nixl_thread_sync_t::NIXL_THREAD_SYNC_NONE, 0, "");
+            std::vector<std::string>{}, false, 2, nixl_thread_sync_t::NIXL_THREAD_SYNC_NONE, 0);
         receiver_ = std::make_unique<nixlUcxWorker>(*context_);
         ASSERT_EQ(UCS_OK,
                   receiver_->regAmCallback(nixl::ucx::am_cb_op_t::NOTIF_STR, receive, &received_));

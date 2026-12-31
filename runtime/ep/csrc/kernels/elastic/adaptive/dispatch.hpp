@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <algorithm>
+
 #include <absl/strings/str_format.h>
 
 #include <nixl_ep_v2/common/compiled.cuh>
@@ -88,11 +90,6 @@ static void __instantiate_kernel() {
 
 constexpr int kNumNotifyWarps = 4;
 
-// Notify shared memory at the kernel's template maxima.
-static int get_num_notify_smem_bytes(int num_max_ranks, int num_max_expert_slots) {
-    return layout::get_num_notify_smem_bytes(num_max_ranks, num_max_expert_slots, kNumNotifyWarps * 32);
-}
-
 // Dispatch token layout with routing metadata
 static layout::TokenLayout get_dispatch_token_layout(
     int num_hidden_bytes, int num_sf_packs, int num_topk) {
@@ -107,21 +104,36 @@ static layout::TokenLayout get_combine_token_layout(int hidden) {
 static int get_num_channels_per_sm(int hidden, int num_hidden_bytes, int num_sf_packs, int num_topk,
                                    int num_max_expert_slots, int num_max_ranks,
                                    int num_smem_bytes,
-                                   bool prefer_overlap_with_compute) {
+                                   bool prefer_overlap_with_compute, int num_max_scaleout_ranks, int num_launch_sms) {
     const auto dispatch_token_layout = get_dispatch_token_layout(num_hidden_bytes, num_sf_packs, num_topk);
     const auto combine_token_layout = get_combine_token_layout(hidden);
-    int num_channels_per_sm = std::min<int>(
-        (num_smem_bytes - get_num_notify_smem_bytes(num_max_ranks, num_max_expert_slots)) / dispatch_token_layout.get_num_bytes<true>(),
-        32 - kNumNotifyWarps);
-    num_channels_per_sm = std::min<int>(
-        num_smem_bytes / combine_token_layout.get_num_bytes<true>(),
-        num_channels_per_sm);
-    num_channels_per_sm = std::min<int>(
-        /* 2 kinds of warps */ num_channels_per_sm / 2, kNumMaxChannelsPerSM);
-    if (not prefer_overlap_with_compute)
-        num_channels_per_sm = std::min<int>(num_channels_per_sm, 4);
+    // Each logical channel uses one send warp and one forward/reduce warp.
+    int num_channels_per_sm = std::min((32 - kNumNotifyWarps) / 2, prefer_overlap_with_compute ? kNumMaxChannelsPerSM : 4);
+    for (; num_channels_per_sm > 0; --num_channels_per_sm) {
+        const int channel_words = num_max_scaleout_ranks > 1 ? num_channels_per_sm * num_launch_sms * num_max_scaleout_ranks : 0;
+        const int notify_bytes = layout::get_num_notify_smem_bytes(num_max_ranks, num_max_expert_slots,
+                                                                   kNumNotifyWarps * 32, channel_words);
+        if (notify_bytes + 2 * num_channels_per_sm * dispatch_token_layout.get_num_bytes<true>() <= num_smem_bytes and
+            2 * num_channels_per_sm * combine_token_layout.get_num_bytes<true>() <= num_smem_bytes)
+            break;
+    }
     EP_HOST_ASSERT(num_channels_per_sm >= 1);
     return num_channels_per_sm;
+}
+
+// Each group of num_launch_sms tokens assigns one token to each SM. get_nixl_channel_idx
+// either gives each SM its own data QPs or stripes the group across shared QPs in order.
+// A group of n tokens thus puts at most ceil(n / data_qps) on any QP, including the tail.
+// One logical channel per SM attains this bound. Dispatch and combine each send at most
+// one notification per token to a given peer. Their entry barriers ensure that peers
+// have consumed the previous kernel's notifications before new sends begin.
+static int64_t required_notif_per_channel(int64_t max_tokens_per_rank, int64_t num_launch_sms, int64_t num_nixl_channels) {
+    EP_HOST_ASSERT(num_nixl_channels >= 2 and "Hybrid mode reserves channel 0 for control traffic");
+    const auto data_qps = num_nixl_channels - 1;
+    const auto full_groups = max_tokens_per_rank / num_launch_sms;
+    const auto tail = max_tokens_per_rank % num_launch_sms;
+    const auto tokens_per_qp = full_groups * math::ceil_div(num_launch_sms, data_qps) + math::ceil_div(tail, data_qps);
+    return std::max<int64_t>(2, tokens_per_qp);  // UCX requires at least two when notifications are enabled.
 }
 
 static void launch_dispatch(void* x, void* sf,

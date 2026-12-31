@@ -67,7 +67,7 @@ public:
     int64_t num_region_bytes = 0;
 
     NIXLEPContext(const std::string& agent_name, int world_rank, int num_world_ranks,
-                  int max_num_scaleup_ranks, int64_t num_region_bytes, int num_channels);
+                  int max_num_scaleup_ranks, int64_t num_region_bytes, int num_channels, int64_t required_notifs);
     ~NIXLEPContext() noexcept;
 
     // Attempt all releases, warning on failure (idempotent).

@@ -7,7 +7,6 @@
 # SPDX-License-Identifier: MIT AND Apache-2.0
 
 import functools
-import os
 import uuid
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
@@ -248,7 +247,7 @@ class ElasticBuffer:
         prefer_overlap_with_compute: whether to prefer overlapping communication with compute.
             Selects the kernel configuration for overlap without changing the launch grid.
         num_bytes: the allocated communication buffer size in bytes, excluding workspace.
-        num_max_tokens_per_rank: the default maximum tokens per rank.
+        num_max_tokens_per_rank: the maximum tokens per rank for any dispatch.
         max_num_scaleout_ranks: the declared maximum number of scaleout ranks (NVLink domains) the buffer is sized for.
         max_num_scaleup_ranks: the declared maximum number of scaleup ranks (positions per domain).
         world_rank: this rank's caller-assigned ID within the maximum world's capacity; independent of physical topology.
@@ -292,6 +291,7 @@ class ElasticBuffer:
         explicitly_destroy: bool = False,
         num_launch_sms: int = 24,
         num_zero_copy_slots: int = 1,
+        num_channels: int = 64,
     ):
         """
         Initialize this rank's buffer without accessing a Store or waiting for peers.
@@ -304,7 +304,8 @@ class ElasticBuffer:
             max_num_scaleout_ranks: positive maximum number of NVLink domains, shared by all peers.
             max_num_scaleup_ranks: positive maximum positions per domain, at most 128, shared by all peers.
                 These maxima size the buffer, handles and kernels; they do not describe current membership.
-            num_max_tokens_per_rank: required positive maximum tokens per rank used for buffer sizing.
+            num_max_tokens_per_rank: positive per-rank token capacity used to size the buffer and, for hybrid-capable
+                buffers, the receive queues. Dispatch uses this capacity by default.
             hidden: required positive hidden dimension of each token.
             num_topk: required integer from 1 through 32; top-k capacity used for buffer sizing.
             use_fp8_dispatch: reserve smaller dispatch arenas for FP8/NVFP4 inputs; False reserves BF16 capacity and also
@@ -323,6 +324,9 @@ class ElasticBuffer:
             num_zero_copy_slots: registered output slots for automatic zero-copy dispatch (default 1; 0 disables it).
                 Use 2 for double buffering and select a slot with `dispatch(zero_copy_slot=...)`.
                 Must match across peers. Slots are reserved only when capacity exceeds 1024 tokens per rank.
+            num_channels: GPU RDMA channels per peer (default 64). Direct-only buffers accept 1–64.
+                Hybrid-capable buffers accept 2–64 and reserve channel 0 for control traffic.
+                Must match across peers, including joiners. Overrides UCX channel settings.
             store: required Store used by default for `connect_ranks`; not accessed during construction.
             num_cpu_timeout_secs: timeout for CPU synchronization, in seconds.
             num_gpu_timeout_secs: timeout for GPU operations, in seconds.
@@ -350,6 +354,11 @@ class ElasticBuffer:
             or num_launch_sms % 2
         ):
             raise ValueError("num_launch_sms must be an even integer between 2 and 64")
+        min_channels = 1 if max_num_scaleout_ranks == 1 else 2
+        if type(num_channels) is not int or not min_channels <= num_channels <= 64:
+            raise ValueError(
+                f"num_channels must be an integer between {min_channels} and 64"
+            )
         _validate_buffer_size_options(num_topk, num_zero_copy_slots)
         self._num_launch_sms = num_launch_sms
         self.num_experts_per_rank = num_experts_per_rank
@@ -366,7 +375,6 @@ class ElasticBuffer:
 
         self.num_max_tokens_per_rank = num_max_tokens_per_rank
 
-        num_nixl_channels = int(os.getenv("NIXL_EP_NIXL_NUM_CHANNELS", 64))
         self.explicitly_destroy = explicitly_destroy
         self.runtime = _C.ElasticBuffer(
             allow_multiple_reduction,
@@ -378,7 +386,7 @@ class ElasticBuffer:
             max_num_scaleout_ranks,
             max_num_scaleup_ranks,
             world_rank,
-            num_nixl_channels,
+            num_channels,
             uuid.uuid4().hex,
             num_experts_per_rank,
             num_launch_sms,
@@ -721,6 +729,7 @@ class ElasticBuffer:
                 receive counts. The local slot count and required allocation stay fixed across topology changes,
                 including graph replay; unused slots receive no tokens.
             num_max_tokens_per_rank: common per-rank capacity for this dispatch (defaults to the constructor value).
+                This may be smaller than the constructor value but cannot exceed it.
                 Actual input lengths may differ across ranks.
             expert_alignment: align the number of tokens received by each local expert to this variable.
             previous_event: the event to wait before actually executing the kernel.
@@ -869,6 +878,7 @@ class ElasticBuffer:
         previous_event_before_epilogue: Optional[EventHandle] = None,
         async_with_compute_stream: bool = False,
         allocate_on_comm_stream: bool = False,
+        out: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, EventOverlap]:
         """
         Combine (reduce) tokens from different ranks back to their original ranks.
@@ -887,9 +897,13 @@ class ElasticBuffer:
                 finished if set.
             allocate_on_comm_stream: control whether all the allocated tensors' ownership to be on the
                 communication stream.
+            out: optional `[num_combined_tokens, hidden]` with `torch.bfloat16`, the
+                destination for the reduced tokens. Must be contiguous and 16-byte aligned on
+                the same device as `x`.
 
         Returns:
             combined_x: the reduced token tensor, with shape `[num_combined_tokens, hidden]` and type `torch.bfloat16`.
+                Uses the supplied `out` storage when provided.
             event: the event after executing the kernel (valid only if `async_with_compute_stream` is set).
         """
         check_torch_deterministic()
@@ -911,5 +925,6 @@ class ElasticBuffer:
             async_with_compute_stream,
             allocate_on_comm_stream,
             handle.do_expand,
+            out,
         )
         return combined_x, EventOverlap(event)

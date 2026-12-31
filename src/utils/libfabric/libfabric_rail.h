@@ -478,7 +478,8 @@ public:
 
     /** Check if this rail copies CUDA memory through host bounce buffers.
      *  True when the EFA provider reports FI_HMEM_P2P_DISABLED for the endpoint, which it
-     *  does when its device cannot reach CUDA memory (no GPU P2P, e.g. g6). */
+     *  does when its device cannot reach CUDA memory (no GPU P2P, e.g. g6).
+     *  @return True if the rail copies CUDA memory through host bounce buffers. */
     [[nodiscard]] bool
     copiesCudaThroughHost() const {
         return cuda_copies_through_host_;
@@ -523,7 +524,7 @@ public:
     nixl_status_t
     postSend(uint64_t immediate_data, fi_addr_t dest_addr, nixlLibfabricReq *req);
 
-    /** Post RDMA write operation with immediate data */
+    /** Post RDMA write operation; immediate_data is sent only if fi_flags has FI_REMOTE_CQ_DATA */
     nixl_status_t
     postWrite(const void *local_buffer,
               size_t length,
@@ -535,7 +536,7 @@ public:
               nixlLibfabricReq *req,
               uint64_t fi_flags = 0);
 
-    /** Post a group of RDMA writes with immediate data, holding the endpoint lock once.
+    /** Post a group of RDMA writes, each with its own fi_flags, holding the endpoint lock once.
      *
      * Each fi_writemsg copies its WQE to the device's write-combined BAR, and the next locked
      * instruction on this core stalls until that copy has drained over PCIe. Releasing ep_mutex_

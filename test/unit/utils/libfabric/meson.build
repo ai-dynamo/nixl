@@ -114,4 +114,14 @@ if get_option('buildtype') != 'release'
 
     test('rail_eagain_timeout_test', rail_eagain_timeout_test_bin)
 
+    xfer_id_test_bin = executable('xfer_id_test',
+               'xfer_id_test.cpp',
+               dependencies: libfabric_unit_test_deps + [thread_dep],
+               include_directories: [nixl_inc_dirs, utils_inc_dirs],
+               link_with: libfabric_utils_lib,
+               cpp_args: libfabric_test_cpp_args,
+               install: true)
+
+    test('xfer_id_test', xfer_id_test_bin)
+
 endif

@@ -1471,7 +1471,7 @@ nixlLibfabricRail::tryPostOneDeferred(const nixlLibfabricPostRequest &pr) {
         msg.data = pr.immediate_data;
 
         const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
-        return fi_writemsg(endpoint, &msg, pr.fi_flags | FI_REMOTE_CQ_DATA);
+        return fi_writemsg(endpoint, &msg, pr.fi_flags);
     }
 
     struct iovec iov {};
@@ -1756,8 +1756,7 @@ nixlLibfabricRail::postWrite(const void *local_buffer,
     while (true) {
         {
             const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
-            const uint64_t effective_flags =
-                (fi_flags & ~static_cast<uint64_t>(FI_MORE)) | FI_REMOTE_CQ_DATA;
+            const uint64_t effective_flags = fi_flags & ~static_cast<uint64_t>(FI_MORE);
             ret = fi_writemsg(endpoint, &msg, effective_flags);
         }
 
@@ -1860,8 +1859,7 @@ nixlLibfabricRail::postWriteBatch(const nixlLibfabricPostRequest *writes,
         // errors), a failing entry can return early after an accepted prefix without a terminating
         // write, and libfabric provides no portable flush op to submit buffered FI_MORE prefixes.
         // Single-ep_mutex_ batching across the write group is still preserved.
-        const uint64_t effective_flags =
-            (write.fi_flags & ~static_cast<uint64_t>(FI_MORE)) | FI_REMOTE_CQ_DATA;
+        const uint64_t effective_flags = write.fi_flags & ~static_cast<uint64_t>(FI_MORE);
         const int ret = fi_writemsg(endpoint, &msg, effective_flags);
         if (ret == 0) {
             NIXL_TRACE << "RDMA write " << posted_out << "/" << count << " posted on rail "

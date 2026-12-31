@@ -54,13 +54,96 @@
 
 namespace tcpxo {
 namespace {
+    using ::dxs::LinearizedRecvOpInterface;
+    using ::dxs::RecvSocketInterface;
+    using ::dxs::Reg;
+    using ::dxs::SendOpInterface;
+    using ::dxs::SendSocketInterface;
+    using ::testing::ByMove;
+    using ::testing::HasSubstr;
     using ::testing::Return;
+    using ::testing::Test;
     using ::testing::UnorderedElementsAre;
 
     static constexpr char kDefaultNicDevName[] = "lo";
 
     static constexpr absl::Duration kConnectionReadyTimeout = absl::Seconds(5);
     static constexpr absl::Duration kPollInterval = absl::Milliseconds(10);
+
+    class MockSendOp : public SendOpInterface {
+    public:
+        MOCK_METHOD(std::optional<absl::Status>, Test, (), (override));
+#ifndef TCPXO_STUB_RXDM_DXS
+        dxs::OpId
+        GetOpId() const override {
+            return 0;
+        }
+
+        dxs::MonotonicTs
+        GetCompletionTime() const override {
+            return {};
+        }
+#endif
+    };
+
+    class MockRecvOp : public LinearizedRecvOpInterface {
+    public:
+        MOCK_METHOD(std::optional<absl::StatusOr<uint64_t>>, Test, (), (override));
+#ifndef TCPXO_STUB_RXDM_DXS
+        dxs::OpId
+        GetOpId() const override {
+            return 0;
+        }
+
+        dxs::MonotonicTs
+        GetCompletionTime() const override {
+            return {};
+        }
+#endif
+    };
+
+    class MockSendSocket : public SendSocketInterface {
+    public:
+        std::optional<absl::Status>
+        SocketReady() override {
+            return absl::OkStatus();
+        }
+#ifndef TCPXO_STUB_RXDM_DXS
+        dxs::WireSocketAddr
+        Peer() const override {
+            return {};
+        }
+
+        std::string
+        Address() const override {
+            return "";
+        }
+#endif
+
+        MOCK_METHOD(absl::StatusOr<std::unique_ptr<SendOpInterface>>,
+                    Send,
+                    (uint64_t offset, size_t size, Reg reg_handle),
+                    (override));
+    };
+
+    class MockRecvSocket : public RecvSocketInterface {
+    public:
+        std::optional<absl::Status>
+        SocketReady() override {
+            return absl::OkStatus();
+        }
+#ifndef TCPXO_STUB_RXDM_DXS
+        dxs::WireSocketAddr
+        Peer() const override {
+            return {};
+        }
+#endif
+
+        MOCK_METHOD(absl::StatusOr<std::unique_ptr<LinearizedRecvOpInterface>>,
+                    RecvLinearized,
+                    (uint64_t offset, size_t size, Reg reg_handle),
+                    (override));
+    };
 
     class MockHostConnection : public HostConnection {
     public:
@@ -99,7 +182,7 @@ namespace {
                     (override));
     };
 
-    class HostConnectionTest : public ::testing::Test {
+    class HostConnectionTest : public Test {
     protected:
         void
         SetUp() override {
@@ -231,15 +314,326 @@ namespace {
         EXPECT_EQ(initiator_->PrepXfer(NIXL_WRITE, {}, handle), absl::OkStatus());
         ASSERT_NE(handle, nullptr);
 
+        // Before posting, CheckXfer reports kNotPosted.
+        auto pre_post_status = initiator_->CheckXfer(*handle);
+        ASSERT_TRUE(pre_post_status.ok());
+        EXPECT_EQ(pre_post_status->state, XferState::kNotPosted);
+        EXPECT_FALSE(pre_post_status->status.has_value());
+
         EXPECT_EQ(initiator_->PostXfer(*handle), absl::OkStatus());
-        EXPECT_EQ(initiator_->CheckXfer(*handle), NIXL_SUCCESS);
+
+        // Completed status is sticky across repeated CheckXfer calls.
+        auto status_1 = initiator_->CheckXfer(*handle);
+        ASSERT_TRUE(status_1.ok());
+        EXPECT_EQ(status_1->state, XferState::kCompleted);
+        EXPECT_EQ(status_1->status, absl::OkStatus());
+
+        auto status_2 = initiator_->CheckXfer(*handle);
+        ASSERT_TRUE(status_2.ok());
+        EXPECT_EQ(status_2->state, XferState::kCompleted);
+        EXPECT_EQ(status_2->status, absl::OkStatus());
 
         EXPECT_EQ(initiator_->ReleaseReqH(*handle), NIXL_SUCCESS);
 
         // Verify operations fail properly for an untracked/invalid request handle
         nixlTcpxoInitiatorReqH dummy_handle(NIXL_WRITE, *initiator_, {});
         EXPECT_EQ(initiator_->PostXfer(dummy_handle).code(), absl::StatusCode::kNotFound);
-        EXPECT_EQ(initiator_->CheckXfer(dummy_handle), NIXL_ERR_BACKEND);
+        auto dummy_status = initiator_->CheckXfer(dummy_handle);
+        EXPECT_EQ(dummy_status.status().code(), absl::StatusCode::kNotFound);
+    }
+
+    // Verifies nixlTcpxoDxsOp transitions from unissued/in-progress to sticky completion and
+    // Reset(), and confirms recv failures preserve their DXS absl::Status code and message.
+    TEST(NixlTcpxoDxsOpTest, SendAndRecvLifecycle) {
+        const DxsOpParams params = {{0, 0}, {0x1000, 128}, {0x2000, 128}, 1, 2, 0};
+
+        // Unissued op returns std::nullopt.
+        nixlTcpxoDxsOp send_op(NIXL_WRITE, nullptr, params, 0);
+        EXPECT_EQ(send_op.checkXfer(absl::ZeroDuration(), absl::ZeroDuration()), std::nullopt);
+
+        // In progress -> success, and terminal status is sticky without re-polling Test().
+        auto mock_send = std::make_unique<MockSendOp>();
+        EXPECT_CALL(*mock_send, Test())
+            .WillOnce(Return(std::nullopt))
+            .WillOnce(Return(absl::OkStatus()));
+        send_op.set_dxs_op(std::move(mock_send));
+        send_op.MarkStarted();
+
+        EXPECT_EQ(send_op.checkXfer(absl::ZeroDuration(), absl::ZeroDuration()), std::nullopt);
+        auto completed = send_op.checkXfer(absl::ZeroDuration(), absl::ZeroDuration());
+        ASSERT_TRUE(completed.has_value());
+        EXPECT_EQ(*completed, absl::OkStatus());
+        auto sticky = send_op.checkXfer(absl::ZeroDuration(), absl::ZeroDuration());
+        ASSERT_TRUE(sticky.has_value());
+        EXPECT_EQ(*sticky, absl::OkStatus());
+
+        // Reset clears completion state and underlying dxs_op.
+        send_op.Reset();
+        EXPECT_EQ(send_op.dxs_op(), nullptr);
+        EXPECT_EQ(send_op.checkXfer(absl::ZeroDuration(), absl::ZeroDuration()), std::nullopt);
+
+        // Recv op preserves DXS failure code and message.
+        const std::string kRecvError = "recv ring full";
+        auto mock_recv = std::make_unique<MockRecvOp>();
+        EXPECT_CALL(*mock_recv, Test()).WillOnce(Return(absl::ResourceExhaustedError(kRecvError)));
+        nixlTcpxoDxsOp recv_op(NIXL_READ, std::move(mock_recv), params, 1);
+        recv_op.MarkStarted();
+
+        auto recv_res = recv_op.checkXfer(absl::ZeroDuration(), absl::ZeroDuration());
+        ASSERT_TRUE(recv_res.has_value());
+        EXPECT_EQ(recv_res->code(), absl::StatusCode::kResourceExhausted);
+        EXPECT_THAT(recv_res->message(), HasSubstr(kRecvError));
+    }
+
+    // Verifies an in-progress op exceeding its timeout completes with kCancelled, which maps to
+    // NIXL_ERR_CANCELED at the top TCPXO boundary.
+    TEST(NixlTcpxoDxsOpTest, TimeoutProducesCancelled) {
+        const DxsOpParams params = {{0, 0}, {0x1000, 128}, {0x2000, 128}, 1, 2, 0};
+        auto mock_send = std::make_unique<MockSendOp>();
+        EXPECT_CALL(*mock_send, Test()).WillOnce(Return(std::nullopt));
+
+        nixlTcpxoDxsOp op(NIXL_WRITE, std::move(mock_send), params, 0);
+        op.MarkStarted();
+        absl::SleepFor(absl::Milliseconds(5));
+
+        auto res = op.checkXfer(absl::ZeroDuration(), absl::Nanoseconds(1));
+        ASSERT_TRUE(res.has_value());
+        EXPECT_EQ(res->code(), absl::StatusCode::kCancelled);
+        EXPECT_EQ(AbslStatusToNixlStatus(*res, __FILE__, __LINE__), NIXL_ERR_CANCELED);
+    }
+
+    class ConnectedHostConnectionTest : public Test {
+    protected:
+        void
+        SetUp() override {
+            target_channel_ = test::MakeControlChannel();
+            ASSERT_TRUE(target_channel_->Listen().ok());
+
+            initiator_channel_ = test::MakeControlChannel();
+            ASSERT_TRUE(initiator_channel_->Listen().ok());
+            auto handle_or_status = initiator_channel_->Connect(
+                target_channel_->GetServiceAddress(), "test_initiator", {});
+            ASSERT_TRUE(handle_or_status.ok());
+
+            endpoint_ = std::make_unique<MockDxsEndpoint>("lo", "0000:00:00.0", 0, GpuDev{});
+
+            auto send_socket = std::make_unique<MockSendSocket>();
+            mock_send_socket_ = send_socket.get();
+            auto recv_socket = std::make_unique<MockRecvSocket>();
+            mock_recv_socket_ = recv_socket.get();
+
+            std::vector<DxsFlow> flows;
+            flows.push_back(DxsFlow{
+                .listen_socket = std::make_unique<test::MockListenSocket>(
+                    test::kDefaultListenSocketPort, test::kDefaultNicAddr),
+                .recv_socket = std::move(recv_socket),
+                .send_socket = std::move(send_socket),
+            });
+
+            absl::flat_hash_map<EndpointPair, EndpointConnection> connection_map;
+            connection_map.insert(
+                {EndpointPair{0, 0},
+                 EndpointConnection{*endpoint_, DxsConnection(std::move(flows))}});
+
+            conn_ = std::make_unique<HostConnection>("test_remote",
+                                                     *handle_or_status,
+                                                     *initiator_channel_,
+                                                     std::move(connection_map),
+                                                     GetUnsetParams(),
+                                                     pending_notifs_,
+                                                     []() {});
+
+            DxsAddressExchangeMessage listen_msg;
+            auto *ep_pair = listen_msg.add_endpoint_pairs();
+            ep_pair->set_local_fastrak_idx(0);
+            ep_pair->set_remote_fastrak_idx(0);
+            auto *addr = ep_pair->add_listen_handles();
+            addr->mutable_addr()->set_addr("127.0.0.1");
+            addr->set_port(12345);
+            ASSERT_EQ(conn_->ParseRemoteListenMap(listen_msg), absl::OkStatus());
+        }
+
+        MPMCQueue<std::pair<std::string, std::string>> pending_notifs_;
+        std::unique_ptr<ControlChannel> target_channel_;
+        std::unique_ptr<ControlChannel> initiator_channel_;
+        std::unique_ptr<MockDxsEndpoint> endpoint_;
+        MockSendSocket *mock_send_socket_{nullptr};
+        MockRecvSocket *mock_recv_socket_{nullptr};
+        std::unique_ptr<HostConnection> conn_;
+    };
+
+    // Verifies a multi-op transfer stays kInProgress until every DXS op finishes, then transitions
+    // to kCompleted with OkStatus.
+    TEST_F(ConnectedHostConnectionTest, MultiOpInProgressThenSuccess) {
+        std::vector<DxsOpParams> ops = {{{0, 0}, {0x1000, 100}, {0x2000, 100}, 1, 1, 0},
+                                        {{0, 0}, {0x3000, 200}, {0x4000, 200}, 2, 2, 0}};
+        nixlTcpxoInitiatorReqH *handle = nullptr;
+        ASSERT_EQ(conn_->PrepXfer(NIXL_WRITE, std::move(ops), handle), absl::OkStatus());
+
+        auto op0 = std::make_unique<MockSendOp>();
+        auto op1 = std::make_unique<MockSendOp>();
+        EXPECT_CALL(*op0, Test()).WillOnce(Return(absl::OkStatus()));
+        EXPECT_CALL(*op1, Test()).WillOnce(Return(std::nullopt)).WillOnce(Return(absl::OkStatus()));
+
+        EXPECT_CALL(*mock_send_socket_, Send(0, 100, 1)).WillOnce(Return(ByMove(std::move(op0))));
+        EXPECT_CALL(*mock_send_socket_, Send(0, 200, 2)).WillOnce(Return(ByMove(std::move(op1))));
+
+        ASSERT_EQ(conn_->PostXfer(*handle), absl::OkStatus());
+
+        // First check: op0 succeeded, op1 still in progress -> overall kInProgress.
+        auto in_prog = conn_->CheckXfer(*handle);
+        ASSERT_TRUE(in_prog.ok());
+        EXPECT_EQ(in_prog->state, XferState::kInProgress);
+        EXPECT_FALSE(in_prog->status.has_value());
+
+        // Second check: op1 completes -> overall kCompleted + OkStatus.
+        auto done = conn_->CheckXfer(*handle);
+        ASSERT_TRUE(done.ok());
+        EXPECT_EQ(done->state, XferState::kCompleted);
+        EXPECT_EQ(done->status, absl::OkStatus());
+    }
+
+    // Verifies that when multiple ops in a transfer fail, CheckXfer aggregates all failure reasons
+    // into one sticky error status.
+    TEST_F(ConnectedHostConnectionTest, MultiOpAggregatesAllFailureReasons) {
+        std::vector<DxsOpParams> ops = {{{0, 0}, {0x1000, 100}, {0x2000, 100}, 1, 1, 0},
+                                        {{0, 0}, {0x3000, 200}, {0x4000, 200}, 2, 2, 0},
+                                        {{0, 0}, {0x5000, 300}, {0x6000, 300}, 3, 3, 0}};
+        nixlTcpxoInitiatorReqH *handle = nullptr;
+        ASSERT_EQ(conn_->PrepXfer(NIXL_WRITE, std::move(ops), handle), absl::OkStatus());
+
+        const std::string kOp0Error = "ack error -5";
+        const std::string kOp2Error = "queue full";
+        auto op0 = std::make_unique<MockSendOp>();
+        auto op1 = std::make_unique<MockSendOp>();
+        auto op2 = std::make_unique<MockSendOp>();
+        EXPECT_CALL(*op0, Test()).WillOnce(Return(absl::InternalError(kOp0Error)));
+        EXPECT_CALL(*op1, Test()).WillOnce(Return(absl::OkStatus()));
+        EXPECT_CALL(*op2, Test()).WillOnce(Return(absl::ResourceExhaustedError(kOp2Error)));
+
+        EXPECT_CALL(*mock_send_socket_, Send(0, 100, 1)).WillOnce(Return(ByMove(std::move(op0))));
+        EXPECT_CALL(*mock_send_socket_, Send(0, 200, 2)).WillOnce(Return(ByMove(std::move(op1))));
+        EXPECT_CALL(*mock_send_socket_, Send(0, 300, 3)).WillOnce(Return(ByMove(std::move(op2))));
+
+        ASSERT_EQ(conn_->PostXfer(*handle), absl::OkStatus());
+
+        auto res1 = conn_->CheckXfer(*handle);
+        ASSERT_TRUE(res1.ok());
+        EXPECT_EQ(res1->state, XferState::kCompleted);
+        ASSERT_TRUE(res1->status.has_value());
+        EXPECT_EQ(res1->status->code(), absl::StatusCode::kInternal);
+        EXPECT_THAT(res1->status->message(), HasSubstr(kOp0Error));
+        EXPECT_THAT(res1->status->message(), HasSubstr("RESOURCE_EXHAUSTED"));
+        EXPECT_THAT(res1->status->message(), HasSubstr(kOp2Error));
+
+        // Failure status stays sticky until reposted.
+        auto res2 = conn_->CheckXfer(*handle);
+        ASSERT_TRUE(res2.ok());
+        EXPECT_EQ(res2->state, XferState::kCompleted);
+        EXPECT_EQ(res2->status, res1->status);
+    }
+
+    // Verifies reposting an in-progress handle fails with kAlreadyExists (NIXL_ERR_REPOST_ACTIVE),
+    // while reposting after completion resets op/handle state and succeeds.
+    TEST_F(ConnectedHostConnectionTest, ParallelRepostRejectedAndSequentialRepostSucceeds) {
+        std::vector<DxsOpParams> ops = {{{0, 0}, {0x1000, 100}, {0x2000, 100}, 1, 1, 0}};
+        nixlTcpxoInitiatorReqH *handle = nullptr;
+        ASSERT_EQ(conn_->PrepXfer(NIXL_WRITE, std::move(ops), handle), absl::OkStatus());
+
+        // First post stays in progress, then fails.
+        const std::string kTransientError = "transient send error";
+        auto first_op = std::make_unique<MockSendOp>();
+        EXPECT_CALL(*first_op, Test())
+            .WillOnce(Return(std::nullopt))
+            .WillOnce(Return(absl::InternalError(kTransientError)));
+        // Second post (after completion) succeeds.
+        auto second_op = std::make_unique<MockSendOp>();
+        EXPECT_CALL(*second_op, Test()).WillOnce(Return(absl::OkStatus()));
+
+        EXPECT_CALL(*mock_send_socket_, Send(0, 100, 1))
+            .WillOnce(Return(ByMove(std::move(first_op))))
+            .WillOnce(Return(ByMove(std::move(second_op))));
+
+        ASSERT_EQ(conn_->PostXfer(*handle), absl::OkStatus());
+        auto in_prog = conn_->CheckXfer(*handle);
+        ASSERT_TRUE(in_prog.ok());
+        EXPECT_EQ(in_prog->state, XferState::kInProgress);
+
+        // Parallel repost while in progress returns kAlreadyExists -> NIXL_ERR_REPOST_ACTIVE.
+        absl::Status parallel_status = conn_->PostXfer(*handle);
+        EXPECT_EQ(parallel_status.code(), absl::StatusCode::kAlreadyExists);
+        EXPECT_EQ(AbslStatusToNixlStatus(parallel_status, __FILE__, __LINE__),
+                  NIXL_ERR_REPOST_ACTIVE);
+
+        // First post completes with failure.
+        auto first_done = conn_->CheckXfer(*handle);
+        ASSERT_TRUE(first_done.ok());
+        EXPECT_EQ(first_done->state, XferState::kCompleted);
+        ASSERT_TRUE(first_done->status.has_value());
+        EXPECT_EQ(first_done->status->code(), absl::StatusCode::kInternal);
+        EXPECT_THAT(first_done->status->message(), HasSubstr(kTransientError));
+
+        // Sequential repost after completion succeeds and resets op/handle state cleanly.
+        ASSERT_EQ(conn_->PostXfer(*handle), absl::OkStatus());
+        auto second_done = conn_->CheckXfer(*handle);
+        ASSERT_TRUE(second_done.ok());
+        EXPECT_EQ(second_done->state, XferState::kCompleted);
+        EXPECT_EQ(second_done->status, absl::OkStatus());
+    }
+
+    // Verifies that if PostXfer fails partway through issuing ops, the handle is marked inactive
+    // and CheckXfer preserves the exact DXS error status.
+    TEST_F(ConnectedHostConnectionTest, PostXferPartialIssueFailurePreservesError) {
+        std::vector<DxsOpParams> ops = {{{0, 0}, {0x1000, 100}, {0x2000, 100}, 1, 1, 0},
+                                        {{0, 0}, {0x3000, 200}, {0x4000, 200}, 2, 2, 0}};
+        nixlTcpxoInitiatorReqH *handle = nullptr;
+        ASSERT_EQ(conn_->PrepXfer(NIXL_WRITE, std::move(ops), handle), absl::OkStatus());
+
+        const std::string kSlotsExhaustedError = "dxs op slots exhausted";
+        auto op0 = std::make_unique<MockSendOp>();
+        EXPECT_CALL(*mock_send_socket_, Send(0, 100, 1)).WillOnce(Return(ByMove(std::move(op0))));
+        EXPECT_CALL(*mock_send_socket_, Send(0, 200, 2))
+            .WillOnce(Return(ByMove(absl::ResourceExhaustedError(kSlotsExhaustedError))));
+
+        absl::Status post_status = conn_->PostXfer(*handle);
+        EXPECT_EQ(post_status.code(), absl::StatusCode::kResourceExhausted);
+        EXPECT_FALSE(handle->post_active());
+
+        auto check_status = conn_->CheckXfer(*handle);
+        ASSERT_TRUE(check_status.ok());
+        EXPECT_EQ(check_status->state, XferState::kCompleted);
+        ASSERT_TRUE(check_status->status.has_value());
+        EXPECT_EQ(check_status->status->code(), absl::StatusCode::kResourceExhausted);
+        EXPECT_THAT(check_status->status->message(), HasSubstr(kSlotsExhaustedError));
+    }
+
+    // Verifies TestProgress polls remote-initiated transfers and enqueues the completion
+    // notification only after the underlying DXS recv op completes.
+    TEST_F(ConnectedHostConnectionTest, TestProgressHandlesRemoteInitiatedTransfers) {
+        const DxsOpParams params = {{0, 0}, {0x1000, 128}, {0x2000, 128}, 1, 2, 0};
+        auto mock_recv = std::make_unique<MockRecvOp>();
+        EXPECT_CALL(*mock_recv, Test())
+            .WillOnce(Return(std::nullopt))
+            .WillOnce(Return(uint64_t{128}));
+        EXPECT_CALL(*mock_recv_socket_, RecvLinearized(0, 128, 1))
+            .WillOnce(Return(ByMove(std::move(mock_recv))));
+
+        const std::string kExpectedNotif = "done_notif";
+        std::vector<nixlTcpxoDxsOp> remote_ops;
+        remote_ops.emplace_back(NIXL_READ, nullptr, params, 0);
+        ASSERT_EQ(conn_->HandleRemoteXferOps(NIXL_READ, std::move(remote_ops), kExpectedNotif),
+                  absl::OkStatus());
+
+        // First tick: still in progress -> notification not enqueued yet.
+        conn_->TestProgress();
+        EXPECT_EQ(pending_notifs_.size(), 0);
+
+        // Second tick: completes -> notification enqueued.
+        conn_->TestProgress();
+        ASSERT_EQ(pending_notifs_.size(), 1);
+        auto notif = pending_notifs_.TryDequeue();
+        ASSERT_TRUE(notif.ok());
+        EXPECT_EQ(notif->second, kExpectedNotif);
     }
 
     TEST_F(HostConnectionTest, PostXferTriggersEstablishEndpointConnections) {
