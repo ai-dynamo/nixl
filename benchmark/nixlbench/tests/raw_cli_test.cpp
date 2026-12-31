@@ -462,7 +462,23 @@ namespace {
             EXPECT_EQ(argument.find("--posix_ios_pool_size="), std::string::npos);
             EXPECT_EQ(argument.find("--posix_kernel_queue_size="), std::string::npos);
             EXPECT_EQ(argument.find("future_parameter"), std::string::npos);
+            EXPECT_EQ(argument.find("--results_dir"), std::string::npos);
         }
+    }
+
+    TEST(RawRequestConversionTest, ResultsDirBecomesTheLegacyFlag) {
+        Arguments arguments{
+            "nixlbench", "raw", "posix", "--results-dir", "/tmp/results", "--path", "/tmp/data"};
+        RawCommandRequest request;
+        bool help = false;
+        std::ostringstream out;
+        std::ostringstream err;
+
+        ASSERT_EQ(parse(arguments, posixMetadata(), request, out, err, help), 0) << err.str();
+        EXPECT_EQ(request.raw.results_dir, "/tmp/results");
+        const auto converted = benchmarkFileArguments(request, "nixlbench");
+        EXPECT_NE(std::find(converted.begin(), converted.end(), "--results_dir=/tmp/results"),
+                  converted.end());
     }
 
 } // namespace

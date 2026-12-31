@@ -133,6 +133,10 @@ namespace {
             ->group("Raw benchmark options");
         raw.add_flag("--dry-run", options.dry_run, "Print the resolved plan without executing")
             ->group("Raw benchmark options");
+        raw.add_option("--results-dir",
+                       options.results_dir,
+                       "Existing directory for the result files (stats-<rank>.jsonl)")
+            ->group("Raw benchmark options");
     }
 
     void
@@ -408,6 +412,9 @@ benchmarkFileArguments(const RawCommandRequest &request, const std::string &prog
         "--warmup_iter=" + std::to_string(request.raw.warmup_iterations),
         "--num_threads=" + std::to_string(request.raw.threads),
         "--pipeline_depth=" + std::to_string(request.raw.pipeline_depth)};
+    if (!request.raw.results_dir.empty()) {
+        arguments.push_back("--results_dir=" + request.raw.results_dir);
+    }
     if (request.has_file_options) {
         arguments.push_back("--filepath=" + request.file.path);
         arguments.push_back("--filenames=" + request.file.filenames);

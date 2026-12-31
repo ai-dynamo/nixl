@@ -32,6 +32,8 @@
 #include <unistd.h>
 #include <memory>
 #include <csignal>
+#include <filesystem>
+#include <fstream>
 
 static std::pair<size_t, size_t>
 getStrideScheme(xferBenchWorker &worker, int num_threads) {
@@ -132,7 +134,8 @@ static int
 processBatchSizes(xferBenchWorker &worker,
                   std::vector<std::vector<xferBenchIOV>> &iov_lists,
                   size_t block_size,
-                  int num_threads) {
+                  int num_threads,
+                  xferBenchStatsWriter &stats_writer) {
     for (size_t batch_size = xferBenchConfig::start_batch_size;
          !worker.signaled() && batch_size <= xferBenchConfig::max_batch_size;
          batch_size *= 2) {
@@ -159,11 +162,6 @@ processBatchSizes(xferBenchWorker &worker,
                 if (!worker.validateTransfer(false, local_trans_lists, local_trans_lists)) {
                     return EXIT_FAILURE;
                 }
-                if (IS_PAIRWISE_AND_SG()) {
-                    // TODO: This is here just to call throughput reduction
-                    // Separate reduction and print
-                    xferBenchUtils::printStats(true, block_size, batch_size, xferBenchStats());
-                }
             } else if (worker.isInitiator()) {
                 std::vector<std::vector<xferBenchIOV>> remote_trans_lists(
                     worker.exchangeIOV(local_trans_lists, block_size));
@@ -177,8 +175,10 @@ processBatchSizes(xferBenchWorker &worker,
                     return EXIT_FAILURE;
                 }
 
-                xferBenchUtils::printStats(
-                    false, block_size, batch_size, std::get<xferBenchStats>(result));
+                if (!stats_writer.write(
+                        block_size, batch_size, std::get<xferBenchStats>(std::move(result)))) {
+                    return EXIT_FAILURE;
+                }
             }
         }
     }
@@ -187,7 +187,7 @@ processBatchSizes(xferBenchWorker &worker,
 }
 
 namespace {
-std::unique_ptr<xferBenchWorker>
+[[nodiscard]] std::unique_ptr<xferBenchWorker>
 createWorker() {
     if (xferBenchConfig::worker_type == XFERBENCH_WORKER_NIXL) {
         std::vector<std::string> devices = xferBenchConfig::parseDeviceList();
@@ -208,6 +208,12 @@ createWorker() {
         return nullptr;
     }
 }
+
+[[nodiscard]] bool
+writesResultFile(xferBenchWorker &worker) {
+    return !xferBenchConfig::results_dir.empty() && worker.isInitiator() &&
+        (!IS_PAIRWISE_AND_SG() || worker.isMasterRank());
+}
 } // namespace
 
 static int
@@ -223,6 +229,17 @@ runBenchmark() {
 
     std::signal(SIGINT, worker_ptr->signalHandler);
     std::signal(SIGTERM, worker_ptr->signalHandler);
+
+    std::ofstream results_file;
+    if (writesResultFile(*worker_ptr)) {
+        const auto path = std::filesystem::path{xferBenchConfig::results_dir} /
+            ("stats-" + std::to_string(worker_ptr->getRT().getRank()) + ".jsonl");
+        results_file.open(path);
+        if (!results_file) {
+            std::cerr << "Failed to open the result file " << path << std::endl;
+            return EXIT_FAILURE;
+        }
+    }
 
     // Ensure all processes are ready before exchanging metadata
     ret = worker_ptr->synchronizeStart();
@@ -255,10 +272,16 @@ runBenchmark() {
         xferBenchUtils::printStatsHeader();
     }
 
+    std::vector<xferBenchStatsWriter::Sink> sinks = {
+        {std::cout, xferBenchStatsWriter::Format::TABLE}};
+    if (results_file.is_open()) {
+        sinks.push_back({results_file, xferBenchStatsWriter::Format::JSON_LINES});
+    }
+    xferBenchStatsWriter stats_writer{worker_ptr->getRT(), std::move(sinks)};
     for (size_t block_size = xferBenchConfig::start_block_size;
          !worker_ptr->signaled() && block_size <= xferBenchConfig::max_block_size;
          block_size *= 2) {
-        ret = processBatchSizes(*worker_ptr, iov_lists, block_size, num_workers);
+        ret = processBatchSizes(*worker_ptr, iov_lists, block_size, num_workers, stats_writer);
         if (0 != ret) {
             return EXIT_FAILURE;
         }
