@@ -401,25 +401,34 @@ nixl_status_t nixlHf3fsEngine::postXfer (const nixl_xfer_op_t &operation,
         hf3fs_handle->io_list.size()) {
         HF3FS_LOG_RETURN(NIXL_ERR_NOT_ALLOWED, "Error: more than UINT_MAX ios");
     }
-    for (auto it = hf3fs_handle->io_list.begin(); it != hf3fs_handle->io_list.end(); ++it) {
-        nixlHf3fsIO* io = *it;
-        void *addr = (io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) ? io->iov.base : io->addr;
+    {
+        const std::lock_guard<std::mutex> guard(hf3fs_handle->ior_lock);
+        for (auto it = hf3fs_handle->io_list.begin(); it != hf3fs_handle->io_list.end(); ++it) {
+            nixlHf3fsIO *io = *it;
+            void *addr = (io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) ? io->iov.base : io->addr;
 
-        // A request can be posted more than once, so copy WRITE data on every post.
-        if (!io->is_read && io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) {
-            memcpy(io->iov.base, io->addr, io->size);
+            // A request can be posted more than once, so copy WRITE data on every post.
+            if (!io->is_read && io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) {
+                memcpy(io->iov.base, io->addr, io->size);
+            }
+
+            status = hf3fs_utils->prepIO(&hf3fs_handle->ior,
+                                          &io->iov,
+                                          addr,
+                                          io->offset,
+                                          io->size,
+                                          io->fd,
+                                          io->is_read,
+                                          io);
+            if (status != NIXL_SUCCESS) {
+                HF3FS_LOG_RETURN(status, "Error: Failed to prepare IO");
+            }
         }
 
-        status = hf3fs_utils->prepIO(
-            &hf3fs_handle->ior, &io->iov, addr, io->offset, io->size, io->fd, io->is_read, io);
+        status = hf3fs_utils->postIOR(&hf3fs_handle->ior);
         if (status != NIXL_SUCCESS) {
-            HF3FS_LOG_RETURN(status, "Error: Failed to prepare IO");
+            HF3FS_LOG_RETURN(status, "Error: Failed to post IOR");
         }
-    }
-
-    status = hf3fs_utils->postIOR(&hf3fs_handle->ior);
-    if (status != NIXL_SUCCESS) {
-        HF3FS_LOG_RETURN(status, "Error: Failed to post IOR");
     }
 
     hf3fs_handle->submitted_ios.fetch_add(hf3fs_handle->io_list.size(), std::memory_order_relaxed);
@@ -496,36 +505,91 @@ void nixlHf3fsEngine::waitForIOsThread(void* handle, void *utils)
 
         if (num_completed > 0) {
             for (int i = 0; i < num_completed; i++) {
+                bool count_completion = true;
+
                 if (!seen_error) {
                     if (cqes[i].result < 0) {
-                        // Write error message before "publishing" it.
                         io_status->error_message = absl::StrFormat(
-                            "Error: I/O operation completed with error: %d", cqes[i].result);
-                        io_status->error_status.store(NIXL_ERR_BACKEND, std::memory_order_release);
+                            "Error: I/O operation completed with error: %d",
+                            cqes[i].result);
+                        io_status->error_status.store(NIXL_ERR_BACKEND,
+                                                      std::memory_order_release);
                         seen_error = true;
                     } else {
                         nixlHf3fsIO *io = (nixlHf3fsIO *)cqes[i].userdata;
-                        // A read that reaches the end of file completes with fewer bytes.
-                        if (io->is_read && static_cast<size_t>(cqes[i].result) < io->size) {
-                            io_status->error_message = absl::StrFormat(
-                                "Error: short read: got %d of %u bytes at offset %u",
-                                cqes[i].result,
-                                io->size,
-                                io->offset);
-                            io_status->error_status.store(NIXL_ERR_BACKEND,
-                                                          std::memory_order_release);
-                            seen_error = true;
-                        } else if (io->is_read && io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) {
+                        size_t bytes = static_cast<size_t>(cqes[i].result);
+
+                        if (io->is_read && bytes < io->size) {
+                            if (bytes == 0) {
+                                // Zero progress (EOF) — no retry possible.
+                                io_status->error_message = absl::StrFormat(
+                                    "Error: short read at EOF: got 0 of %u bytes"
+                                    " at offset %u",
+                                    io->size,
+                                    io->offset);
+                                io_status->error_status.store(
+                                    NIXL_ERR_BACKEND,
+                                    std::memory_order_release);
+                                seen_error = true;
+                            } else {
+                                // Partial read — copy completed portion (DRAM)
+                                // and retry the remaining bytes.
+                                if (io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) {
+                                    memcpy(io->addr, io->iov.base, bytes);
+                                }
+                                io->addr =
+                                    static_cast<uint8_t *>(io->addr) + bytes;
+                                io->offset += bytes;
+                                io->size -= bytes;
+
+                                void *retry_addr =
+                                    (io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM)
+                                        ? static_cast<void *>(io->iov.base)
+                                        : io->addr;
+                                nixl_status_t s;
+                                {
+                                    const std::lock_guard<std::mutex> guard(
+                                        hf3fs_handle->ior_lock);
+                                    s = hf3fs_utils->prepIO(
+                                        &hf3fs_handle->ior,
+                                        &io->iov,
+                                        retry_addr,
+                                        io->offset,
+                                        io->size,
+                                        io->fd,
+                                        true,
+                                        io);
+                                    if (s == NIXL_SUCCESS) {
+                                        s = hf3fs_utils->postIOR(
+                                            &hf3fs_handle->ior);
+                                    }
+                                }
+                                if (s != NIXL_SUCCESS) {
+                                    io_status->error_message =
+                                        "Error: Failed to retry short read";
+                                    io_status->error_status.store(
+                                        NIXL_ERR_BACKEND,
+                                        std::memory_order_release);
+                                    seen_error = true;
+                                } else {
+                                    count_completion = false;
+                                }
+                            }
+                        } else if (io->is_read &&
+                                   io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) {
                             memcpy(io->addr, io->iov.base, io->size);
                         }
                     }
                 }
 
-                // Always count the completion so that all in-flight IOs are
-                // drained before the thread exits.  Use release ordering so
-                // that checkXfer() can observe the error via acquire on
-                // completed_ios.
-                hf3fs_handle->completed_ios.fetch_add(1, std::memory_order_release);
+                if (count_completion) {
+                    // Count the completion so that all in-flight IOs are
+                    // drained before the thread exits.  Release ordering lets
+                    // checkXfer() observe the error via acquire on
+                    // completed_ios.
+                    hf3fs_handle->completed_ios.fetch_add(
+                        1, std::memory_order_release);
+                }
             }
         }
     }

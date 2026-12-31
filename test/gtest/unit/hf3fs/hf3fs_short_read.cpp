@@ -8,6 +8,7 @@
 #include "hf3fs_backend.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -20,6 +21,10 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+
+// When non-zero, the next hf3fs_prep_io read clamps its result to this many
+// bytes, simulating a partial completion.  Atomically reset to zero after use.
+std::atomic<size_t> g_force_partial_bytes{0};
 
 // Fake of the 3FS usrbio calls that the plugin uses, on top of ordinary files. Like 3FS, it reports
 // the number of bytes transferred in cqe.result, which is short when a read reaches end of file.
@@ -107,7 +112,12 @@ hf3fs_prep_io(const hf3fs_ior *ior,
               size_t off,
               uint64_t len,
               const void *userdata) {
-    const ssize_t ret = read ? pread(fd, ptr, len, off) : pwrite(fd, ptr, len, off);
+    ssize_t ret = read ? pread(fd, ptr, len, off) : pwrite(fd, ptr, len, off);
+    // Simulate a partial completion when requested.
+    size_t cap = g_force_partial_bytes.exchange(0);
+    if (cap > 0 && read && ret > 0 && static_cast<size_t>(ret) > cap) {
+        ret = static_cast<ssize_t>(cap);
+    }
     hf3fs_cqe cqe = {};
     cqe.result = ret < 0 ? -errno : ret;
     cqe.userdata = userdata;
@@ -228,11 +238,23 @@ TEST_P(hf3fsShortReadTest, FullReadSucceeds) {
     EXPECT_TRUE(std::all_of(data, data + io_size, [](char c) { return c == file_byte; }));
 }
 
+TEST_P(hf3fsShortReadTest, PartialReadRetries) {
+    // The file has all the data, but the fake forces the first read to return
+    // only half the bytes.  The retry reads the rest and succeeds.
+    g_force_partial_bytes = io_size / 2;
+    EXPECT_EQ(readFile(io_size), NIXL_SUCCESS);
+    const char *data = static_cast<const char *>(buffer_);
+    EXPECT_TRUE(std::all_of(data, data + io_size, [](char c) { return c == file_byte; }));
+}
+
 TEST_P(hf3fsShortReadTest, TruncatedFileFails) {
+    // File is shorter than requested.  The first read returns partial data,
+    // the retry gets zero bytes (EOF), triggering NIXL_ERR_BACKEND.
     EXPECT_EQ(readFile(io_size / 2), NIXL_ERR_BACKEND);
 }
 
 TEST_P(hf3fsShortReadTest, EmptyFileFails) {
+    // Zero-progress completion: pread returns 0 immediately.
     EXPECT_EQ(readFile(0), NIXL_ERR_BACKEND);
 }
 
