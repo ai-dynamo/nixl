@@ -187,6 +187,7 @@ public:
 
 class nixlLibfabricEngine : public nixlBackendEngine {
     friend class nixlLibfabricRail; // Allow nixlLibfabricRail to access private members
+    friend class nixlLibfabricEngineTestPeer;
 
 private:
     // Store user's original progress thread preference

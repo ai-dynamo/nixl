@@ -21,12 +21,13 @@
 #include <google/protobuf/repeated_ptr_field.h>
 #include <optional>
 
-#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_format.h"
 #include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "backend_aux.h"
 #include "common/nixl_log.h"
 
@@ -39,16 +40,16 @@
 
 namespace tcpxo {
 
-nixl_status_t
+std::optional<absl::Status>
 nixlTcpxoDxsOp::checkXfer(absl::Duration slowness_threshold, absl::Duration timeout_threshold) {
     VLOG_EVERY_N_SEC(1, 1) << "nixlTcpxoDxsOp::checkXfer called for op: flow: " << flow_idx_
                            << " params: " << params_ << " (" << COUNTER << " total)";
     if (completion_status_.has_value()) {
-        return *completion_status_;
+        return completion_status_;
     }
     // Likely waiting on the endpoints to be connected
     if (dxs_op_ == nullptr) {
-        return NIXL_ERR_NOT_POSTED;
+        return std::nullopt;
     }
 
     // Ensure slowness threshold is initialized
@@ -76,10 +77,12 @@ nixlTcpxoDxsOp::checkXfer(absl::Duration slowness_threshold, absl::Duration time
     if (!status.has_value()) {
         absl::Duration elapsed = absl::Now() - start_time_;
         if (timeout_threshold != absl::ZeroDuration() && elapsed > timeout_threshold) {
-            NIXL_ERROR << "Op Timeout: flow: " << flow_idx_ << " params: " << params_
-                       << " exceeded timeout threshold of " << timeout_threshold;
-            MarkCompleted(NIXL_ERR_CANCELED);
-            return *completion_status_;
+            MarkCompleted(absl::CancelledError(
+                absl::StrFormat("Op Timeout: flow: %u params: %s exceeded timeout threshold of %s",
+                                flow_idx_,
+                                absl::FormatStreamed(params_),
+                                absl::FormatDuration(timeout_threshold))));
+            return completion_status_;
         }
 
         if (current_slowness_threshold_ != absl::ZeroDuration() &&
@@ -90,17 +93,31 @@ nixlTcpxoDxsOp::checkXfer(absl::Duration slowness_threshold, absl::Duration time
         }
         VLOG_EVERY_N_SEC(1, 1) << "Op: flow: " << flow_idx_ << " params: " << params_
                                << " is still in progress";
-        return NIXL_IN_PROG;
-    } else if (!status.value().ok()) {
-        NIXL_ERROR << "Op Failed: flow: " << flow_idx_ << " params: " << params_
-                   << " with status: " << status.value();
-        MarkCompleted(NIXL_ERR_CANCELED);
-        return *completion_status_;
+        return std::nullopt;
     }
+
+    if (!status->ok()) {
+        MarkCompleted(absl::Status(status->code(),
+                                   absl::StrFormat("Op Failed: flow: %u params: %s: %s",
+                                                   flow_idx_,
+                                                   absl::FormatStreamed(params_),
+                                                   status->message())));
+        return completion_status_;
+    }
+
     // Status has value and it is OK, successful Op
     NIXL_DEBUG << "Op " << params_ << " completed successfully";
-    MarkCompleted(NIXL_SUCCESS);
-    return *completion_status_;
+    MarkCompleted(absl::OkStatus());
+    return completion_status_;
+}
+
+void
+nixlTcpxoDxsOp::Reset() {
+    dxs_op_.reset();
+    completion_status_ = std::nullopt;
+    start_time_ = absl::InfinitePast();
+    end_time_ = absl::InfinitePast();
+    current_slowness_threshold_ = absl::ZeroDuration();
 }
 
 nixlTcpxoBackendReqH::nixlTcpxoBackendReqH(const nixl_xfer_op_t op_type,
@@ -136,11 +153,21 @@ nixlTcpxoTargetReqH::nixlTcpxoTargetReqH(const nixl_xfer_op_t op_type,
 }
 
 void
-nixlTcpxoTargetReqH::MarkXferInactive(nixl_status_t last_post_result) {
+nixlTcpxoBackendReqH::MarkXferActive() {
+    if (xfer_status_.state == XferState::kCompleted) {
+        for (auto &op : ops_) {
+            op.Reset();
+        }
+    }
+    xfer_status_ = XferStatus::InProgress();
+}
+
+void
+nixlTcpxoTargetReqH::MarkXferInactive(absl::Status last_post_result) {
     if (post_active() && notification_.has_value()) {
         connection_.EnqueueNotification(*notification_);
     }
-    nixlTcpxoBackendReqH::MarkXferInactive(last_post_result);
+    nixlTcpxoBackendReqH::MarkXferInactive(std::move(last_post_result));
 }
 
 absl::Status
@@ -169,18 +196,18 @@ nixlTcpxoBackendReqH::postXfer() {
     if (!error_status.ok()) {
         NIXL_ERROR << "Failed to issue DXS op: " << failed_op->params()
                    << " with status: " << error_status;
-        failed_op->MarkCompleted(NIXL_ERR_BACKEND);
+        failed_op->MarkCompleted(error_status);
 
         for (auto *op : issued_ops) {
             NIXL_DEBUG << "Cancelling issued DXS op: " << op->params();
-            op->MarkCompleted(NIXL_ERR_CANCELED);
+            op->MarkCompleted(absl::CancelledError("Cancelled due to sibling op failure"));
         }
 
         for (auto *op : unissued_ops) {
             NIXL_DEBUG << "Unissued DXS op cancelled: " << op->params();
-            op->MarkCompleted(NIXL_ERR_NOT_POSTED);
+            op->MarkCompleted(absl::CancelledError("Not posted due to earlier op failure"));
         }
-        MarkXferInactive(NIXL_ERR_BACKEND);
+        MarkXferInactive(error_status);
         return error_status;
     }
 
@@ -188,46 +215,46 @@ nixlTcpxoBackendReqH::postXfer() {
     return absl::OkStatus();
 }
 
-nixl_status_t
+XferStatus
 nixlTcpxoBackendReqH::checkXfer() {
     if (!post_active()) {
-        return last_post_result_;
+        return xfer_status_;
     }
 
-    std::vector<nixl_status_t> op_statuses;
-    op_statuses.reserve(ops_.size());
+    absl::Status error;
+    bool any_in_progress = false;
 
     // Make sure to call test on all ops
     for (auto &op : ops_) {
-        op_statuses.push_back(
-            op.checkXfer(connection_.slowness_threshold(), connection_.timeout_threshold()));
-    }
-    std::optional<nixl_status_t> any_failed{std::nullopt};
-    bool any_in_progress = false;
-    for (const auto &op_status : op_statuses) {
-        if (op_status == NIXL_IN_PROG || op_status == NIXL_ERR_NOT_POSTED) {
+        std::optional<absl::Status> op_status =
+            op.checkXfer(connection_.slowness_threshold(), connection_.timeout_threshold());
+        if (!op_status.has_value()) {
             any_in_progress = true;
-        } else if (op_status != NIXL_SUCCESS) {
-            any_failed = op_status;
-        } else {
+        } else if (op_status->ok()) {
             RecordCompletion();
+        } else if (error.ok()) {
+            error = *op_status;
+        } else {
+            error = absl::Status(error.code(),
+                                 absl::StrCat(error.message(), "; ", op_status->ToString()));
         }
     }
 
-    if (any_failed.has_value()) {
-        NIXL_ERROR << "Some DXS ops failed for handle " << id_;
-        MarkXferInactive(*any_failed);
-        return last_post_result_;
-    } else if (any_in_progress) {
+    if (!error.ok()) {
+        NIXL_ERROR << "Some DXS ops failed for handle " << id_ << ": " << error;
+        MarkXferInactive(std::move(error));
+        return xfer_status_;
+    }
+    if (any_in_progress) {
         VLOG_EVERY_N_SEC(1, 1)
             << "nixlTcpxoBackendReqH::checkXfer: transfer in progress for handle " << id_ << " ("
             << COUNTER << " total)";
-        return NIXL_IN_PROG;
-    } else {
-        NIXL_DEBUG << "All DXS ops completed for handle " << id_;
-        MarkXferInactive(NIXL_SUCCESS);
-        return last_post_result_;
+        return XferStatus::InProgress();
     }
+
+    NIXL_DEBUG << "All DXS ops completed for handle " << id_;
+    MarkXferInactive(absl::OkStatus());
+    return xfer_status_;
 }
 
 HostConnection::~HostConnection() {
@@ -323,18 +350,23 @@ HostConnection::PostXfer(nixlTcpxoInitiatorReqH &handle) {
     }
 
     handle.MarkXferActive();
-    absl::Cleanup reset_handle_active = [&handle] { handle.MarkXferInactive(NIXL_ERR_BACKEND); };
+    const absl::Status status = PostXferUnlocked(handle);
+    if (!status.ok() && handle.post_active()) {
+        handle.MarkXferInactive(status);
+    }
+    return status;
+}
 
-    const auto status = HasRemoteListenHandles(handle.ops());
-    if (status.code() == absl::StatusCode::kFailedPrecondition) {
+absl::Status
+HostConnection::PostXferUnlocked(nixlTcpxoInitiatorReqH &handle) {
+    const auto listen_status = HasRemoteListenHandles(handle.ops());
+    if (listen_status.code() == absl::StatusCode::kFailedPrecondition) {
         NIXL_DEBUG << "Deferring postXfer for handle " << handle.id()
                    << " until remote listen handles are received from " << remote_name_;
         pending_xfers_.push_back(&handle);
-        std::move(reset_handle_active).Cancel();
         return absl::OkStatus();
-    } else if (!status.ok()) {
-        return status;
     }
+    RETURN_IF_ERROR(listen_status);
 
     // The XferMessage this constructs also tells the target which endpoints we need to
     // connect/accept on. Since connection are symmetric, both sides know which endpoints are and
@@ -342,35 +374,31 @@ HostConnection::PostXfer(nixlTcpxoInitiatorReqH &handle) {
     // on the XferOps in this message. The connect/accept dance serves as barrier for both sides to
     // synchronize this transfer on
     ASSIGN_OR_RETURN(tcpxo::Message msg, ConstructXferMessageAndAssignFlows(handle));
-    auto send_id_or_status = channel_.ScheduleSend(remote_handle_, std::move(msg));
-    if (!send_id_or_status.ok()) {
-        return send_id_or_status.status();
-    }
+    RETURN_IF_ERROR(channel_.ScheduleSend(remote_handle_, std::move(msg)).status());
     handle.MarkXferMsgSent();
 
     absl::flat_hash_set<EndpointPair> endpoints_to_establish;
     RETURN_IF_ERROR(FindUnconnectedEndpoints(handle.ops(), endpoints_to_establish));
-    const auto establish_connections_enqueued =
+    const bool establish_connections_enqueued =
         EstablishEndpointConnections(endpoints_to_establish);
     if (establish_connections_enqueued) {
         NIXL_DEBUG << "Deferring postXfer for handle " << handle.id()
                    << " until endpoint connections are established";
         pending_xfers_.push_back(&handle);
-        std::move(reset_handle_active).Cancel();
         return absl::OkStatus();
     }
 
     NIXL_DEBUG << "Proceeding with immediate postXfer for handle " << handle.id();
-    std::move(reset_handle_active).Cancel();
     return handle.postXfer();
 }
 
-nixl_status_t
+absl::StatusOr<XferStatus>
 HostConnection::CheckXfer(nixlTcpxoInitiatorReqH &handle) {
     VLOG_EVERY_N_SEC(1, 1) << "HostConnection::CheckXfer called for handle " << handle.id();
     absl::MutexLock lock(request_map_mutex_);
     if (request_map_.find(handle.id()) == request_map_.end()) {
-        return NIXL_ERR_BACKEND;
+        return absl::NotFoundError(
+            absl::StrCat("checkXfer requested with unknown handle ", handle.id()));
     }
     return handle.checkXfer();
 }
@@ -828,7 +856,7 @@ HostConnection::EstablishEndpointConnectionsAndDrainPendingOps() {
             if (!msg_or_status.ok()) {
                 NIXL_ERROR << "Failed to construct Xfer message for handle " << handle->id()
                            << " with status: " << msg_or_status.status();
-                handle->MarkXferInactive(NIXL_ERR_BACKEND);
+                handle->MarkXferInactive(msg_or_status.status());
                 it = pending_xfers_.erase(it);
                 continue;
             }
@@ -839,7 +867,7 @@ HostConnection::EstablishEndpointConnectionsAndDrainPendingOps() {
                 NIXL_ERROR << "Failed to send Xfer message for handle " << handle->id()
                            << ". We are probably mid-connection teardown. Status: "
                            << send_id_or_status.status();
-                handle->MarkXferInactive(NIXL_ERR_BACKEND);
+                handle->MarkXferInactive(send_id_or_status.status());
                 it = pending_xfers_.erase(it);
                 continue;
             }
@@ -964,14 +992,14 @@ HostConnection::TestProgress() {
                 break;
             }
             auto remote_handle = std::move(*remote_handle_or_status);
-            auto status = remote_handle->checkXfer();
-            if (status == NIXL_IN_PROG) {
+            auto xfer_status = remote_handle->checkXfer();
+            if (xfer_status.state == XferState::kInProgress) {
                 // Transfer Pending
                 remote_initiated_xfers_.Enqueue(std::move(remote_handle));
-            } else if (status != NIXL_SUCCESS) {
+            } else if (xfer_status.status.has_value() && !xfer_status.status->ok()) {
                 // Transfer Error
                 NIXL_ERROR << "Remote Initiated Transfer Failed for handle " << remote_handle->id()
-                           << ": " << status;
+                           << ": " << *xfer_status.status;
             } else {
                 // Transfer Complete
             }

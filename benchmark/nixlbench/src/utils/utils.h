@@ -113,6 +113,7 @@
 #define XFERBENCH_BACKEND_INFINIA "INFINIA"
 #define XFERBENCH_BACKEND_DOCA_MEMOS "DOCA_MEMOS"
 #define XFERBENCH_BACKEND_DAOS "DAOS"
+#define XFERBENCH_BACKEND_TCPXO "TCPXO"
 
 // POSIX API types
 #define XFERBENCH_POSIX_API_AIO "AIO"
@@ -227,6 +228,7 @@ public:
     static bool storage_enable_direct;
     static bool reregister_mem;
     static bool prepared_xfer;
+    static bool skip_desc_merge;
     static int pipeline_depth;
     static size_t memos_keys_per_thread;
     static bool memos_reuse_local;

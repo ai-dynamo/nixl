@@ -598,6 +598,7 @@ TEST(LibfabricRailStripingTest, AsymmetricL2R4StripesAcrossAllRemoteRails) {
         /*remote_selected_endpoints=*/{0, 1, 2, 3},
         peers.initiator_to_target_addrs,
         /*xfer_id=*/42,
+        /*remote_cq_data=*/true,
         [&local_completions](nixl_status_t cb_status) {
             EXPECT_EQ(cb_status, NIXL_SUCCESS);
             ++local_completions;
@@ -671,6 +672,7 @@ TEST(LibfabricRailStripingTest, AsymmetricL2R4NonZeroRemoteRailSubset) {
                   remote_subset,
                   peers.initiator_to_target_addrs,
                   /*xfer_id=*/77,
+                  /*remote_cq_data=*/true,
                   [&local_completions](nixl_status_t cb_status) {
                       EXPECT_EQ(cb_status, NIXL_SUCCESS);
                       ++local_completions;
@@ -726,6 +728,7 @@ TEST(LibfabricRailStripingTest, AsymmetricL2R3CoprimeAndUnalignedRemainder) {
                       /*remote_selected_endpoints=*/{0, 1, 2},
                       peers.initiator_to_target_addrs,
                       /*xfer_id=*/99,
+                      /*remote_cq_data=*/true,
                       [&completions](nixl_status_t cb_status) {
                           EXPECT_EQ(cb_status, NIXL_SUCCESS);
                           ++completions;
@@ -787,6 +790,7 @@ TEST(LibfabricRailStripingTest, AsymmetricL1R4AndSingleRailL1R1) {
                       /*remote_selected_endpoints=*/{0, 1, 2, 3},
                       peers.initiator_to_target_addrs,
                       /*xfer_id=*/101,
+                      /*remote_cq_data=*/true,
                       [&completions](nixl_status_t cb_status) {
                           EXPECT_EQ(cb_status, NIXL_SUCCESS);
                           ++completions;
@@ -828,6 +832,7 @@ TEST(LibfabricRailStripingTest, AsymmetricL1R4AndSingleRailL1R1) {
                       /*remote_selected_endpoints=*/{0},
                       peers.initiator_to_target_addrs,
                       /*xfer_id=*/102,
+                      /*remote_cq_data=*/true,
                       [&completions](nixl_status_t cb_status) {
                           EXPECT_EQ(cb_status, NIXL_SUCCESS);
                           ++completions;
@@ -872,6 +877,7 @@ TEST(LibfabricRailStripingTest, AsymmetricL4R2AndSymmetricL2R2PreserveUpstreamBe
                       /*remote_selected_endpoints=*/{0, 1},
                       peers.initiator_to_target_addrs,
                       /*xfer_id=*/201,
+                      /*remote_cq_data=*/true,
                       [&completions](nixl_status_t cb_status) {
                           EXPECT_EQ(cb_status, NIXL_SUCCESS);
                           ++completions;
@@ -920,6 +926,7 @@ TEST(LibfabricRailStripingTest, AsymmetricL4R2AndSymmetricL2R2PreserveUpstreamBe
                       /*remote_selected_endpoints=*/{0, 1},
                       peers.initiator_to_target_addrs,
                       /*xfer_id=*/202,
+                      /*remote_cq_data=*/true,
                       [&completions](nixl_status_t cb_status) {
                           EXPECT_EQ(cb_status, NIXL_SUCCESS);
                           ++completions;
@@ -968,6 +975,7 @@ TEST(LibfabricRailStripingTest, SmallAndSubStripeCountTransfersFallbackToSingleR
                       /*remote_selected_endpoints=*/{0, 1, 2, 3},
                       peers.initiator_to_target_addrs,
                       /*xfer_id=*/301,
+                      /*remote_cq_data=*/true,
                       [&completions](nixl_status_t cb_status) {
                           EXPECT_EQ(cb_status, NIXL_SUCCESS);
                           ++completions;
@@ -1012,6 +1020,7 @@ TEST(LibfabricRailStripingTest, SmallAndSubStripeCountTransfersFallbackToSingleR
                           /*remote_selected_endpoints=*/{0, 1, 2, 3},
                           peers.initiator_to_target_addrs,
                           static_cast<uint16_t>(310 + k),
+                          /*remote_cq_data=*/true,
                           [&completions](nixl_status_t cb_status) {
                               EXPECT_EQ(cb_status, NIXL_SUCCESS);
                               ++completions;
@@ -1062,6 +1071,7 @@ TEST(LibfabricRailStripingTest, OffsetBasedAddressingAndStripedReadL2R4) {
                       /*remote_selected_endpoints=*/{0, 1, 2, 3},
                       peers.initiator_to_target_addrs,
                       /*xfer_id=*/401,
+                      /*remote_cq_data=*/true,
                       [&completions](nixl_status_t cb_status) {
                           EXPECT_EQ(cb_status, NIXL_SUCCESS);
                           ++completions;
@@ -1103,6 +1113,7 @@ TEST(LibfabricRailStripingTest, OffsetBasedAddressingAndStripedReadL2R4) {
                       /*remote_selected_endpoints=*/{0, 1, 2, 3},
                       peers.initiator_to_target_addrs,
                       /*xfer_id=*/402,
+                      /*remote_cq_data=*/false,
                       [&completions](nixl_status_t cb_status) {
                           EXPECT_EQ(cb_status, NIXL_SUCCESS);
                           ++completions;
@@ -1151,6 +1162,7 @@ TEST(LibfabricRailStripingTest, PartialFailureAndEmptyRailValidation) {
                                                         /*remote_selected_endpoints=*/{0, 1, 2, 3},
                                                         peers.initiator_to_target_addrs,
                                                         /*xfer_id=*/501,
+                                                        /*remote_cq_data=*/true,
                                                         nullptr,
                                                         submitted,
                                                         0,
@@ -1170,6 +1182,7 @@ TEST(LibfabricRailStripingTest, PartialFailureAndEmptyRailValidation) {
                                                         /*remote_selected_endpoints=*/{},
                                                         peers.initiator_to_target_addrs,
                                                         /*xfer_id=*/502,
+                                                        /*remote_cq_data=*/true,
                                                         nullptr,
                                                         submitted,
                                                         0,
@@ -1193,6 +1206,7 @@ TEST(LibfabricRailStripingTest, PartialFailureAndEmptyRailValidation) {
                   /*remote_selected_endpoints=*/{0, 1, 2, 3},
                   peers.initiator_to_target_addrs,
                   /*xfer_id=*/503,
+                  /*remote_cq_data=*/true,
                   [&completions](nixl_status_t cb_status) {
                       EXPECT_EQ(cb_status, NIXL_SUCCESS);
                       ++completions;
