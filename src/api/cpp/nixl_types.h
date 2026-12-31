@@ -96,6 +96,7 @@ enum class nixl_backend_capability_t : uint64_t {
     TRANSFORM = 1ULL << 5, ///< Changes the data representation and requires explicit selection
     NOTIF_CALLBACK = 1ULL << 6, ///< Passes received notifications to deliverNotif(), requires NOTIF
     COMPLETION = 1ULL << 7, ///< Calls nixl_opt_b_args_t::callback when a posted request completes
+    PREP_RAW_DESCS = 1ULL << 8, ///< prepXfer() works on raw descriptors, see nixlXferDescs
 };
 
 /**
@@ -157,6 +158,8 @@ backendCapabilityStr(const nixl_backend_capability_t cap) noexcept {
         return "NOTIF_CALLBACK";
     case nixl_backend_capability_t::COMPLETION:
         return "COMPLETION";
+    case nixl_backend_capability_t::PREP_RAW_DESCS:
+        return "PREP_RAW_DESCS";
     }
     return "UNKNOWN";
 }
@@ -260,6 +263,24 @@ public:
 };
 
 /**
+ * @struct nixlTraceParams
+ * @brief The application's trace for a request, a post or a notification.
+ */
+struct nixlTraceParams {
+    /**
+     * @var context The trace context of the application's span, as a W3C
+     *      `traceparent` or NIXL's 26-byte trace context record.
+     */
+    nixl_blob_t context;
+
+    /**
+     * @var baggage The application's W3C `baggage`, up to 8192 bytes of printable
+     *      ASCII, recorded with its trace.
+     */
+    nixl_blob_t baggage;
+};
+
+/**
  * @struct nixlAgentOptionalArgs
  * @brief A structure for optional argument that can be provided to relevant agent methods.
  *        The ABI tag is part of the symbol name of every function that takes this structure.
@@ -294,8 +315,7 @@ struct [[gnu::abi_tag("v2")]] nixlAgentOptionalArgs {
     bool hasNotif = false;
 
     /**
-     * @var skipDescMerge Legacy flag to skip merging consecutive descriptors.
-     *      Deprecated. Kept for backward compatibility.
+     * @var skipDescMerge Skip merging consecutive descriptors in makeXferReq.
      */
     bool skipDescMerge = false;
 
@@ -342,10 +362,9 @@ struct [[gnu::abi_tag("v2")]] nixlAgentOptionalArgs {
     nixl_blob_t customParam;
 
     /**
-     * @var traceContext The trace context of the application's span, as a W3C
-     *      `traceparent` or NIXL's 26-byte trace context record.
+     * @var trace The application's trace context and baggage for this call.
      */
-    nixl_blob_t traceContext;
+    nixlTraceParams trace;
 
     /**
      * @var monitor Completion monitor to attach the transfer posted by postXferReq to.

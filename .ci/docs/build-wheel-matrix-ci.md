@@ -72,8 +72,10 @@ The CI runner uses podman-in-container. `build-container.sh` is called inside th
 
 The Dockerfile has two stages:
 
-- **`wheel_base`** — builds all slow dependencies (hwloc, OpenSSL, Abseil, gRPC, etcd, curl, AWS SDK, libxml2, Azure SDK, Rust, DOCA, gdrcopy, libfabric, Python/uv, UCX). Built and pushed to Artifactory by CI-demo when `CI_IMAGE_TAG` changes. This stage is never rebuilt per-PR.
+- **`wheel_base`** — builds all slow dependencies (hwloc, OpenSSL, Abseil, gRPC, etcd, curl, AWS SDK, libxml2, Azure SDK, Rust, DOCA, gdrcopy, libfabric, Python/uv, UCX, and WebRTC on x86_64). Built and pushed to Artifactory by CI-demo when `CI_IMAGE_TAG` changes. This stage is never rebuilt per-PR.
 - **`wheel`** — `FROM $wheel_base AS wheel` — builds NIXL itself and runs `build-wheel.sh`. The `wheel_base` ARG is overridden to the Artifactory URL so this stage pulls the pre-built image as its base; only ~16 steps run per PR.
+
+WebRTC, needed for GPUDirect-TCPXO hardware support, needs Ubuntu 22.04, so it is compiled in a separate stage and copied into `wheel_base`. It is opt-in: CI passes `--build-arg WEBRTC_IMAGE=webrtc_${arch}`, and the default (`scratch`) skips it.
 
 ```dockerfile
 ARG BASE_IMAGE
@@ -347,12 +349,12 @@ This is handled by `contrib/tomlutil.py` which modifies `pyproject.toml` during 
 ### PyPI Repository Configuration
 ```yaml
 credentials:
-  - credentialsId: 'svc-nixl-new-artifactory-token'
+  - credentialsId: 'svc-nixl-il-artifactory-token'
     usernameVariable: 'ARTIFACTORY_USER'
     passwordVariable: 'ARTIFACTORY_TOKEN'
 
 env:
-  ARTIFACTORY_PYPI_URL: https://artifactory.nvidia.com/artifactory/api/pypi/sw-nbu-sxw-nixl-pypi-local
+  ARTIFACTORY_PYPI_URL: https://il.artifactory.nvidia.com/artifactory/api/pypi/sw-nbu-sxw-nixl-pypi-local
 ```
 
 ### Wheel Upload Process
@@ -380,11 +382,11 @@ Users can install wheels from Artifactory:
 ```bash
 # Using pip with extra index
 pip install nixl-cu13 \
-  --extra-index-url https://artifactory.nvidia.com/artifactory/api/pypi/sw-nbu-sxw-nixl-pypi-local
+  --extra-index-url https://il.artifactory.nvidia.com/artifactory/api/pypi/sw-nbu-sxw-nixl-pypi-local
 
 # Or configure in pip.conf
 [global]
-extra-index-url = https://artifactory.nvidia.com/artifactory/api/pypi/sw-nbu-sxw-nixl-pypi-local
+extra-index-url = https://il.artifactory.nvidia.com/artifactory/api/pypi/sw-nbu-sxw-nixl-pypi-local
 ```
 
 ## 8. Troubleshooting

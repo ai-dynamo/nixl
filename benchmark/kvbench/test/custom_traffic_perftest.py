@@ -537,24 +537,11 @@ class CTPerftest:
         """Fill each receive chunk with a byte its sender never writes.
 
         Only needed for --verify-buffers, so a chunk no transfer wrote fails
-        the check. Callers run it outside the timed setup and transfer loops.
+        the check. Callers run it outside the timed setup and transfer windows.
         """
         for src_rank, recv_buf in enumerate(recv_bufs):
             if recv_buf is not None:
                 fill_tensor_bytes(recv_buf, recv_unwritten_byte(src_rank))
-
-    def _mark_all_recv_bufs_unwritten(
-        self, recv_bufs_per_tp: list[list[Optional[torch.Tensor]]]
-    ) -> None:
-        """Mark every receive chunk, then wait for all ranks to do the same.
-
-        Receive descriptors are already shared, so without the barrier a fast
-        sender could write a chunk before its receiver marks it, and the
-        marker would overwrite the delivered data.
-        """
-        for recv_bufs in recv_bufs_per_tp:
-            self._mark_recv_bufs_unwritten(recv_bufs)
-        dist_rt.barrier()
 
     def _prepare_tp(
         self, tp: TrafficPattern
@@ -767,7 +754,9 @@ class CTPerftest:
 
         handles, send_bufs, recv_bufs = self._prepare_tp(self.traffic_pattern)
         if verify_buffers:
-            self._mark_all_recv_bufs_unwritten([recv_bufs])
+            self._mark_recv_bufs_unwritten(recv_bufs)
+            # Descriptors are already shared. Finish marking before any write.
+            dist_rt.barrier()
 
         for _ in range(self.warmup_iters):
             pending_handles = self._run_tp(handles)

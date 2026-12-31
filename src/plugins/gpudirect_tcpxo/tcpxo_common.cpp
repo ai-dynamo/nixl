@@ -43,7 +43,7 @@ AbslStatusToNixlStatus(const absl::Status &status, const char *file, int line) {
     case absl::StatusCode::kPermissionDenied:
         return NIXL_ERR_NOT_ALLOWED;
     case absl::StatusCode::kAlreadyExists:
-        return NIXL_IN_PROG;
+        return NIXL_ERR_REPOST_ACTIVE;
     default:
         return NIXL_ERR_BACKEND;
     }

@@ -82,6 +82,101 @@ put(const memViewElem &src,
 }
 
 /**
+ * @brief Post a single-region memory transfer from local to remote GPU.
+ *
+ * This function creates and posts a transfer request using memory view
+ * elements @a src and @a dst.
+ * The write carries @a notif, a 32-bit value that the receiver can read
+ * with readNotif() on the same channel.
+ *
+ * For each peer and channel, the sender must not exceed the receiver's
+ * configured notification limit. Once the limit is reached, the sender
+ * must wait for the receiver to finish reading those notifications before
+ * sending more on that channel.
+ *
+ * @tparam level    Level of cooperation of the transfer.
+ * @tparam mode     Execution mode. DYNAMIC (default) reads it from the memory view at
+ *                  run time. A fixed mode must match the view.
+ *
+ * @param src         [in]  Source memory view element
+ * @param dst         [in]  Destination memory view element
+ * @param size        [in]  Size in bytes to transfer
+ * @param notif       [in]  32-bit notification value
+ * @param channel_id  [in]  Channel ID to use for the transfer
+ * @param flags       [in]  Transfer flags
+ * @param xfer_status [in,out] Optional status handle for getXferStatus()
+ *
+ * @return NIXL_IN_PROG     Transfer posted successfully.
+ * @return NIXL_ERR_BACKEND An error occurred in the backend.
+ * @return NIXL_ERR_INVALID_PARAM Either memory view handle is null or the destination
+ *                                has an invalid execution mode.
+ * @return NIXL_ERR_NOT_SUPPORTED The destination uses PROXY or GPUNETIO_DIRECT,
+ *                                a UCX_DIRECT destination is paired with a non-UCX_DIRECT
+ *                                source, or the backend does not support notifications.
+ */
+template<level_t level = level_t::THREAD, exec_mode_t mode = exec_mode_t::DYNAMIC>
+__device__ nixl_status_t
+putWithNotif(const memViewElem &src,
+             const memViewElem &dst,
+             size_t size,
+             uint32_t notif,
+             unsigned channel_id = 0,
+             uint64_t flags = 0,
+             xferStatusH *xfer_status = nullptr) {
+    return impl::putWithNotif<level, mode>(src, dst, size, notif, channel_id, flags, xfer_status);
+}
+
+/**
+ * @brief Attempt to read a notification from a peer on a channel using a single thread.
+ *
+ * Each reader maintains its own absolute notification index for that peer and channel.
+ * If the notification is pending, NIXL returns NIXL_IN_PROG and leaves @a notif
+ * unchanged. The application retries with the same @a notif_index.
+ * When the notification is ready, NIXL writes its value to @a notif and returns
+ * NIXL_SUCCESS. The application increments its index by one to read the next
+ * notification.
+ *
+ * On NIXL_SUCCESS, the data written by the corresponding putWithNotif()
+ * and all preceding puts to the same peer on the same channel is visible
+ * to the calling thread. Other threads must synchronize with the calling
+ * thread before accessing that data.
+ *
+ * The receiver must successfully read each notification at least once
+ * to make room for new notifications.
+ * A notification remains outstanding and available for repeated reads
+ * until all intended readers have finished reading it, provided the
+ * sender respects the configured limit of outstanding notifications.
+ * If the sender exceeds this limit for a peer and channel, unread
+ * notifications may be lost.
+ *
+ * @tparam mode  DYNAMIC selects the execution mode from the peer's memory view.
+ *               A fixed mode must match the view.
+ *
+ * @param mvh         [in]  Receiver's remote memory view handle
+ * @param index       [in]  Index of the sender's entry in the memory view
+ * @param channel_id  [in]  Channel the sender used for putWithNotif()
+ * @param notif_index [in]  Absolute index of the notification to read
+ * @param notif       [out] 32-bit value supplied by the sender, written only on success
+ *
+ * @return NIXL_SUCCESS The notification was read.
+ * @return NIXL_IN_PROG The notification is pending.
+ * @return NIXL_ERR_INVALID_PARAM @a mvh is null, the view has an invalid execution mode,
+ *                                or the backend reports an invalid parameter.
+ * @return NIXL_ERR_NOT_SUPPORTED The view uses PROXY or GPUNETIO_DIRECT, or the backend
+ *                                does not support notifications.
+ * @return NIXL_ERR_BACKEND An error occurred in the backend.
+ */
+template<exec_mode_t mode = exec_mode_t::DYNAMIC>
+__device__ nixl_status_t
+readNotif(nixlMemViewH mvh,
+          size_t index,
+          unsigned channel_id,
+          uint64_t notif_index,
+          uint32_t &notif) {
+    return impl::readNotif<mode>(mvh, index, channel_id, notif_index, notif);
+}
+
+/**
  * @brief Post a single-region memory transfer from remote to local GPU.
  *
  * @tparam mode     Execution mode; DYNAMIC (default) reads it from the memory view at run
@@ -161,24 +256,25 @@ getPtr(nixlMemViewH mvh, size_t index) {
 }
 
 /**
- * @brief Flush all outstanding operations posted through a channel.
- * Block until prior operations on the remote view's channel complete.
+ * @brief Post a flush of all outstanding operations through a channel.
  *
  * @tparam level    Level of cooperation of the flush operation.
  * @tparam mode     Execution mode; DYNAMIC reads it from the memory view,
  *                  a fixed mode must match the view.
  * @param remote     [in] Remote memory view to flush.
  * @param channel_id [in] Channel used by the preceding operations.
+ * @param xfer_status [out] Status handle (use @ref nixl::gpu::getXferStatus).
  *
- * @return NIXL_SUCCESS           All prior operations on the channel completed.
+ * @return NIXL_SUCCESS           All prior operations completed immediately.
+ * @return NIXL_IN_PROG           Flush posted successfully.
  * @return NIXL_ERR_BACKEND       An error occurred in the backend.
  * @return NIXL_ERR_NOT_SUPPORTED Backend or execution mode does not support flush.
  * @return NIXL_ERR_INVALID_PARAM The view has an invalid execution mode.
  */
 template<level_t level = level_t::THREAD, exec_mode_t mode = exec_mode_t::DYNAMIC>
 __device__ nixl_status_t
-flush(const nixlMemViewH &remote, unsigned channel_id = 0) {
-    return impl::flush<level, mode>(remote, channel_id);
+flush(const nixlMemViewH &remote, unsigned channel_id, xferStatusH &xfer_status) {
+    return impl::flush<level, mode>(remote, channel_id, &xfer_status);
 }
 
 } // namespace nixl::gpu
@@ -198,7 +294,7 @@ flush(const nixlMemViewH &remote, unsigned channel_id = 0) {
  * @return NIXL_ERR_BACKEND An error occurred in the backend.
  */
 template<nixl_gpu_level_t level = nixl_gpu_level_t::THREAD,
-         nixl_device_exec_mode_t mode = nixl_device_exec_mode_t::DYNAMIC>
+         nixl::gpu::exec_mode_t mode = nixl::gpu::exec_mode_t::DYNAMIC>
 __device__ nixl_status_t
 nixlGpuGetXferStatus(nixlGpuXferStatusH &xfer_status) {
     return nixl::gpu::getXferStatus<level, mode>(xfer_status);
@@ -225,7 +321,7 @@ nixlGpuGetXferStatus(nixlGpuXferStatusH &xfer_status) {
  * @return NIXL_ERR_BACKEND An error occurred in the backend.
  */
 template<nixl_gpu_level_t level = nixl_gpu_level_t::THREAD,
-         nixl_device_exec_mode_t mode = nixl_device_exec_mode_t::DYNAMIC>
+         nixl::gpu::exec_mode_t mode = nixl::gpu::exec_mode_t::DYNAMIC>
 __device__ nixl_status_t
 nixlPut(const nixlMemViewElem &src,
         const nixlMemViewElem &dst,
@@ -256,7 +352,7 @@ nixlPut(const nixlMemViewElem &src,
  * @return NIXL_ERR_BACKEND An error occurred in the backend.
  */
 template<nixl_gpu_level_t level = nixl_gpu_level_t::THREAD,
-         nixl_device_exec_mode_t mode = nixl_device_exec_mode_t::DYNAMIC>
+         nixl::gpu::exec_mode_t mode = nixl::gpu::exec_mode_t::DYNAMIC>
 __device__ nixl_status_t
 nixlAtomicAdd(uint64_t value,
               const nixlMemViewElem &counter,
@@ -282,7 +378,7 @@ nixlAtomicAdd(uint64_t value,
  *
  * @return Pointer to the mapped memory, or nullptr if not available.
  */
-template<nixl_device_exec_mode_t mode = nixl_device_exec_mode_t::DYNAMIC>
+template<nixl::gpu::exec_mode_t mode = nixl::gpu::exec_mode_t::DYNAMIC>
 __device__ inline void *
 nixlGetPtr(nixlMemViewH mvh, size_t index) {
     return nixl::gpu::getPtr<mode>(mvh, index);

@@ -46,9 +46,9 @@ public:
     beginSpan(Name name, Kind kind) = 0;
 
     virtual void
-    pushContext(const TraceIdentity &identity) = 0;
+    pushContext(const TraceIdentity &identity) noexcept = 0;
     virtual void
-    popContext() = 0;
+    popContext() noexcept = 0;
 
     [[nodiscard]] virtual std::string_view
     name() const noexcept = 0;

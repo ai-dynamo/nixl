@@ -58,7 +58,25 @@ public:
     // Failed reads leave the cursor and output buffer unchanged.
     nixl_status_t getBuf(const std::string &tag, void *buf, ssize_t len);
 
+    /**
+     * @brief The next field's value, consuming the field, without logging.
+     * @return std::nullopt, leaving the cursor unchanged, unless the remaining buffer holds
+     *         a complete field tagged @p tag with the required trailing '|' separator.
+     *         The view points into this object's buffer and is valid until the buffer
+     *         changes or the object is destroyed.
+     */
+    [[nodiscard]] std::optional<std::string_view>
+    getBufView(std::string_view tag) noexcept;
+
+    [[nodiscard]] static constexpr size_t
+    fieldSize(std::string_view tag, size_t value_size) noexcept {
+        return tag.size() + sizeof(size_t) + value_size + 1;
+    }
+
     /* Ser/Des buffer management */
+    void
+    reserve(size_t size);
+
     std::string
     exportStr() const;
 

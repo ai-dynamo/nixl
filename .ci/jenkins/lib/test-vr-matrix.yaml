@@ -31,7 +31,7 @@ job: nixl-ci-gpu-vr
 # Fail job if one of the steps fails or continue
 failFast: false
 
-timeout_minutes: 420
+timeout_minutes: 7080
 
 registry_host: il.artifactory.nvidia.com
 registry_auth: svc-nixl-il-artifactory-token
@@ -63,10 +63,10 @@ env:
   SLURM_GRES: gpu:2
   SLURM_MEM: 128G
   SLURM_MINCPUS: 24
-  # Nodes whose configuration differs from the rest of the partition
-  SLURM_EXCLUDE: 'vr-nvl72-ts3-l06-comp137,vr-nvl72-ts3-l06-comp139,vr-nvl72-ts3-l06-comp141,vr-nvl72-ts2b-l10-comp102'
+  # IMEX feature as a proxy for a working NVLink fabric, which the UCX device API tests need
+  SLURM_CONSTRAINT: 'IMEX'
   SLURM_JOB_TIMEOUT: '02:00:00'
-  SLURM_IMMEDIATE_TIMEOUT: 14400
+  SLURM_IMMEDIATE_TIMEOUT: 414000
   SSH_CREDENTIALS_ID: 'svc-nixl-ssh_key'
   JOB_ID_FILE_ROOT: "/mnt/pvc/${JOB_BASE_NAME}"
   STORAGE_DRIVER: overlay
@@ -108,6 +108,15 @@ runs_on_dockers:
      build_args: '--build-arg ARCH=${arch}'
     }
 
+  - {
+     file: '.ci/dockerfiles/Dockerfile.slurm_helper',
+     name: 'slurm_helper',
+     arch: "aarch64",
+     tag: "${CI_IMAGE_TAG}",
+     limits: "{memory: 2Gi, cpu: 1000m}",
+     requests: "{memory: 2Gi, cpu: 1000m}"
+    }
+
 matrix:
   axes:
     arch:
@@ -118,6 +127,7 @@ taskName: "${name}/${arch}/${axis_index}"
 steps:
   - name: Compiling NIXL Docker Image
     containerSelector: "{name: 'build_helper_dl'}"
+    stage: build
     credentialsId:
       - 'svc-nixl-il-artifactory-token'
       - 'svc-nixl-github-read-only-token'
@@ -151,7 +161,8 @@ steps:
       done
 
   - name: Allocate Environment
-    containerSelector: "{name: 'build_helper_dl'}"
+    containerSelector: "{name: 'slurm_helper'}"
+    stage: test
     parallel: false
     shell: action
     module: slurmCI
@@ -163,6 +174,8 @@ steps:
       nodes: "${SLURM_NODES}"
       jobTimeout: "${SLURM_JOB_TIMEOUT}"
       immediateTimeout: "${SLURM_IMMEDIATE_TIMEOUT}"
+      queueReportEvery: "3600"
+      queueAlertGithubCredentialsId: "svc-nixl-github-token"
       jobName: "${JOB_BASE_NAME}-${BUILD_NUMBER}"
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_${BUILD_NUMBER}.txt"
       credentialsId: "${SSH_CREDENTIALS_ID}"
@@ -171,13 +184,14 @@ steps:
         "--gres=${SLURM_GRES}",
         "--mem=${SLURM_MEM}",
         "--mincpus=${SLURM_MINCPUS}",
-        "--exclude=${SLURM_EXCLUDE}"
+        "--constraint=${SLURM_CONSTRAINT}"
       ]
 
   - name: Sync Container Image
     # Import the image onto the node before the timed test stages, so a slow
     # registry pull is not counted against (and does not time out) a test stage.
-    containerSelector: "{name: 'build_helper_dl'}"
+    containerSelector: "{name: 'slurm_helper'}"
+    stage: test
     timeout: 30
     parallel: false
     shell: action
@@ -193,7 +207,8 @@ steps:
       containerName: "nixl-ci-vr-${BUILD_NUMBER}"
 
   - name: Run Python tests
-    containerSelector: "{name: 'build_helper_dl'}"
+    containerSelector: "{name: 'slurm_helper'}"
+    stage: test
     timeout: 15
     parallel: false
     shell: action
@@ -201,7 +216,7 @@ steps:
     run: run
     args:
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_${BUILD_NUMBER}.txt"
-      testScript: ".gitlab/test_python.sh ${NIXL_INSTALL_DIR}"
+      testScript: "NIXL_CI_RESERVE_TCP_PORTS=1 .gitlab/test_python.sh ${NIXL_INSTALL_DIR}"
       headNode: "${SLURM_HEAD_NODE}"
       headUser: "${SLURM_HEAD_USER}"
       dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-gpu-vr-test:${BUILD_NUMBER}"
@@ -209,7 +224,8 @@ steps:
       containerName: "nixl-ci-vr-${BUILD_NUMBER}"
 
   - name: Run Rust tests
-    containerSelector: "{name: 'build_helper_dl'}"
+    containerSelector: "{name: 'slurm_helper'}"
+    stage: test
     timeout: 10
     parallel: false
     shell: action
@@ -217,7 +233,7 @@ steps:
     run: run
     args:
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_${BUILD_NUMBER}.txt"
-      testScript: ".gitlab/test_rust.sh ${NIXL_INSTALL_DIR}"
+      testScript: "NIXL_CI_RESERVE_TCP_PORTS=1 .gitlab/test_rust.sh ${NIXL_INSTALL_DIR}"
       headNode: "${SLURM_HEAD_NODE}"
       headUser: "${SLURM_HEAD_USER}"
       dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-gpu-vr-test:${BUILD_NUMBER}"
@@ -225,7 +241,8 @@ steps:
       containerName: "nixl-ci-vr-${BUILD_NUMBER}"
 
   - name: Run CPP tests
-    containerSelector: "{name: 'build_helper_dl'}"
+    containerSelector: "{name: 'slurm_helper'}"
+    stage: test
     timeout: 45
     parallel: false
     shell: action
@@ -233,7 +250,7 @@ steps:
     run: run
     args:
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_${BUILD_NUMBER}.txt"
-      testScript: ".gitlab/test_cpp.sh ${NIXL_INSTALL_DIR} run_uring"
+      testScript: "NIXL_CI_RESERVE_TCP_PORTS=1 .gitlab/test_cpp.sh ${NIXL_INSTALL_DIR} run_uring"
       headNode: "${SLURM_HEAD_NODE}"
       headUser: "${SLURM_HEAD_USER}"
       dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-gpu-vr-test:${BUILD_NUMBER}"
@@ -244,7 +261,8 @@ steps:
       ]
 
   - name: Run Nixlbench tests
-    containerSelector: "{name: 'build_helper_dl'}"
+    containerSelector: "{name: 'slurm_helper'}"
+    stage: test
     timeout: 10
     parallel: false
     shell: action
@@ -252,7 +270,7 @@ steps:
     run: run
     args:
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_${BUILD_NUMBER}.txt"
-      testScript: ".gitlab/test_nixlbench.sh ${NIXL_INSTALL_DIR}"
+      testScript: "NIXL_CI_RESERVE_TCP_PORTS=1 .gitlab/test_nixlbench.sh ${NIXL_INSTALL_DIR}"
       headNode: "${SLURM_HEAD_NODE}"
       headUser: "${SLURM_HEAD_USER}"
       dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-gpu-vr-test:${BUILD_NUMBER}"
@@ -263,7 +281,7 @@ steps:
       ]
 
 pipeline_stop:
-  containerSelector: "{name: 'build_helper_dl'}"
+  containerSelector: "{name: 'slurm_helper'}"
   parallel: false
   shell: action
   module: slurmCI

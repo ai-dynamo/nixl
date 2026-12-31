@@ -241,7 +241,7 @@ nixlDocaEngine::prepareNativeView(const nixl_meta_dlist_t *local,
                 nativeState_->stream, count * sizeof(GpunetioViewElem), storage.elements) ||
             !allocateOnStream(nativeState_->stream, sizeof(GpunetioDeviceView), storage.header) ||
             !allocateOnStream(
-                nativeState_->stream, sizeof(nixlDeviceMemViewWrapper), storage.wrapper)) {
+                nativeState_->stream, sizeof(nixl::gpu::memViewWrapper), storage.wrapper)) {
             return NIXL_ERR_BACKEND;
         }
         GpunetioDeviceView header{};
@@ -280,8 +280,8 @@ nixlDocaEngine::prepareNativeView(const nixl_meta_dlist_t *local,
                 }
             }
         }
-        const nixlDeviceMemViewWrapper wrapper{nixl_device_exec_mode_t::GPUNETIO_DIRECT,
-                                               storage.header.get()};
+        const nixl::gpu::memViewWrapper wrapper{nixl::gpu::exec_mode_t::GPUNETIO_DIRECT,
+                                                storage.header.get()};
         if (!copyOnStream(
                 stream, storage.wrapper.get(), &wrapper, sizeof(wrapper), cudaMemcpyHostToDevice)) {
             return NIXL_ERR_BACKEND;

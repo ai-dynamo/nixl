@@ -1261,12 +1261,6 @@ class SequentialCTPerftest(CTPerftest):
 
         state.results["metadata"]["prepare_tp_time"] = time.time() - s
 
-        if verify_buffers:
-            # Outside prepare_tp_time: only verify runs pay for the markers.
-            self._mark_all_recv_bufs_unwritten(
-                [recv_bufs for _, recv_bufs in state.tp_bufs]
-            )
-
         state.storage_read_handles = [
             self._prepare_storage_read(i) for i in range(len(self.traffic_patterns))
         ]
@@ -1417,7 +1411,14 @@ class SequentialCTPerftest(CTPerftest):
                 if self.my_rank not in tp.all_participating_ranks():
                     continue
 
-                self._barrier_tp(tp)
+                # Patterns share the receive buffer. A later sender must wait
+                # until its receiver has checked the previous pattern and
+                # marked this one's chunks.
+                verify_tp = verify_buffers and tp.has_rdma()
+                if verify_tp:
+                    _, recv_bufs = state.tp_bufs[tp_ix]
+                    self._mark_recv_bufs_unwritten(recv_bufs)
+                self._barrier_tp(tp, senders_only=not verify_tp)
 
                 # Both compute sleeps now run inside _execute_workload_tp, so
                 # they land between the right I/O phases.
@@ -1429,6 +1430,8 @@ class SequentialCTPerftest(CTPerftest):
                     state.storage_read_handles[tp_ix],
                     state.storage_write_handles[tp_ix],
                 )
+                if verify_tp:
+                    self._verify_tp(tp, recv_bufs, print_recv_buffers)
                 tp_starts[tp_ix] = tp_result["rdma_start"]
                 tp_ends[tp_ix] = tp_result["rdma_end"]
                 storage_read_times[tp_ix] = tp_result["read_time"]
@@ -1450,14 +1453,6 @@ class SequentialCTPerftest(CTPerftest):
                     "storage_read_ends": storage_read_ends,
                 }
             )
-
-            if verify_buffers:
-                for i, tp in enumerate(self.traffic_patterns):
-                    # Storage-only TPs have no RDMA matrix to validate.
-                    if not tp.has_rdma():
-                        continue
-                    send_bufs, recv_bufs = state.tp_bufs[i]
-                    self._verify_tp(tp, recv_bufs, print_recv_buffers)
 
         # Phase 2: Single batch allgather of all iterations' timing data
         # (replaces 6 * n_iters allgather calls with 1 total)

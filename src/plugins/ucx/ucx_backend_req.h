@@ -39,10 +39,6 @@ public:
     std::uint64_t traceRequestId = 0;
     std::uint64_t traceExecution = 0;
 
-#ifdef HAVE_UCX_SGL_API
-    std::optional<nixl::ucx::sglXfer> sgl;
-#endif
-
     explicit nixlUcxBackendReqH(nixlUcxWorker *worker) {
         setWorker(worker);
     }
@@ -112,6 +108,13 @@ public:
         return false;
     }
 
+#ifdef HAVE_UCX_SGL_API
+    [[nodiscard]] virtual std::optional<nixl::ucx::sglXfer> &
+    getSgl() noexcept {
+        return sgl_;
+    }
+#endif
+
     virtual void
     release() {
         size_t incomplete_reqs = 0;
@@ -152,16 +155,22 @@ public:
         size_t incomplete_reqs = 0;
         nixl_status_t out_ret = NIXL_SUCCESS;
         for (nixlUcxReq req : requests_) {
-            const nixl_status_t ret = nixl::ucx::ucsToNixlStatus(ucp_request_check_status(req));
+            const ucs_status_t ucs_status = ucp_request_check_status(req);
+            const nixl_status_t ret = nixl::ucx::ucsToNixlStatus(ucs_status);
             if (ret == NIXL_SUCCESS) [[likely]] {
                 worker_->reqRelease(req);
             } else if (ret == NIXL_IN_PROG) {
+                NIXL_WARN << "request handle " << this
+                          << ": UCX completed the endpoint flush before the data request";
                 if (out_ret == NIXL_SUCCESS) {
                     out_ret = NIXL_IN_PROG;
                 }
                 requests_[incomplete_reqs++] = req;
             } else {
-                // Any other ret value is ERR and will be returned
+                NIXL_ERROR << "request handle " << this
+                           << ": UCX completed the endpoint flush while the data request"
+                           << " failed with status " << ucs_status_string(ucs_status);
+                requests_[incomplete_reqs++] = req;
                 out_ret = checkConnection(ret);
             }
         }
@@ -269,6 +278,10 @@ private:
         const nixl_status_t conn_status = ep_->checkTxState();
         return (conn_status != NIXL_SUCCESS) ? conn_status : status;
     }
+
+#ifdef HAVE_UCX_SGL_API
+    std::optional<nixl::ucx::sglXfer> sgl_;
+#endif
 
     // Keeps the connection (which owns the endpoint) alive for the lifetime
     // of the request handle.

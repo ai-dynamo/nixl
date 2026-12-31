@@ -28,6 +28,7 @@ Find relevant files in the index and read them. Paths are relative to this skill
 Project overview, contribution and community policies, security reporting, and third-party license attributions.
 - [NVIDIA Inference Xfer Library (NIXL)](../../README.md): Project overview, supported platforms, source builds, Python wheel, Rust bindings, Docker, ROCm, examples, and etcd.
 - [Contribution Guidelines](../../CONTRIBUTING.md): Development environment, code standards, contribution process, plugin development, testing, documentation, pull requests, and DCO.
+- [NIXL PR Review Guidelines](../../REVIEW.md): PR review rules: CI gates, scope, backports, tests, risk checklist, and comment style.
 - [Contributor Covenant Code of Conduct](../../CODE_OF_CONDUCT.md): Community behavior standards, scope, reporting, and enforcement guidelines.
 - [Report a Security Vulnerability](../../SECURITY.md): Security vulnerability reporting via NVIDIA PSIRT email, web form, PGP key, and required details.
 - [C++ third-party attributions](../../ATTRIBUTIONS-CPP.md): Third-party C and C++ libraries, repository links, and license texts.
@@ -187,6 +188,7 @@ CI jobs, crash debugging, GPU RDMA setup, tests, Conda builds, AWS testing, and 
 Public C++ headers and Python modules for agents, descriptors, backends, telemetry, and logging.
 - [nixlAgent (nixl.h)](../../src/api/cpp/nixl.h): Declares nixlAgent for backends, memory registration, transfers, memory views, notifications, and peer and etcd metadata.
 - [Descriptors (nixl_descriptors.h)](../../src/api/cpp/nixl_descriptors.h): Declares nixlBasicDesc, nixlStrideDesc, nixlBlobDesc, nixlRemoteDesc, nixlDescList, and descriptor-list aliases.
+- [Transfer completion monitor (nixl_monitor.h)](../../src/api/cpp/nixl_monitor.h) covers `waitAny()`, `waitAll()` and event loop integration.
 - [Notification callbacks (nixl_notif.h)](../../src/api/cpp/nixl_notif.h): Declares nixlNotifCallback, the interface that receives notifications routed by byte prefix.
 - [nixlAgentConfig (nixl_params.h)](../../src/api/cpp/nixl_params.h): Declares nixlAgentConfig for progress and listener threads, synchronization, telemetry, and etcd.
 - [Core types (nixl_types.h)](../../src/api/cpp/nixl_types.h): Declares nixl_mem_t, nixl_xfer_op_t, nixl_status_t, nixl_thread_sync_t, nixl_backend_capability_t, nixlAgentOptionalArgs, nixlMemViewH, and nixlXferTelemetry.
@@ -195,6 +197,6 @@ Public C++ headers and Python modules for agents, descriptors, backends, telemet
 - [nixlBackendPlugin (backend_plugin.h)](../../src/api/cpp/backend/backend_plugin.h): Declares nixlBackendPlugin, creator template, plugin API, and dynamic loading entry points.
 - [nixlTelemetryExporter (telemetry_exporter.h)](../../src/api/cpp/telemetry/telemetry_exporter.h): Declares nixlTelemetryExporter, exporter initialization, batch hooks, and bind-failure handling.
 - [nixlTelemetryPlugin (telemetry_plugin.h)](../../src/api/cpp/telemetry/telemetry_plugin.h): Declares nixlTelemetryPlugin, exporter creator, plugin API, and dynamic loading entry points.
-- [Python package exports (__init__.py)](../../src/api/python/__init__.py): Re-exports nixl_agent, nixl_agent_config, nixl_backend_handle, nixl_notification_monitor, nixl_prepped_dlist_handle, nixl_xfer_handle, nixl_thread_sync_t, and DEFAULT_COMM_PORT.
+- [Python package exports (__init__.py)](../../src/api/python/__init__.py): Re-exports nixl_agent, nixl_agent_config, nixl_backend_handle, nixl_completion_monitor, nixl_notification_monitor, nixl_prepped_dlist_handle, nixl_xfer_handle, nixl_thread_sync_t, and DEFAULT_COMM_PORT.
 - [Python nixl_agent API (_api.py)](../../src/api/python/_api.py): Implements nixl_agent, configuration, descriptor helpers, memory registration, transfers, notifications, and metadata.
 - [Python logging (logging.py)](../../src/api/python/logging.py): Configures Python logging, get_logger, NIXL_LOG_LEVEL, and NIXL_DEBUG_LOGGING.

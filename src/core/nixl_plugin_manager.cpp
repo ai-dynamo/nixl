@@ -808,6 +808,9 @@ void nixlPluginManager::registerBuiltinPlugins() {
     NIXL_REGISTER_STATIC_PLUGIN(Backend, DOCA_MEMOS)
 #endif
 
+#ifdef STATIC_PLUGIN_TCPXO
+    NIXL_REGISTER_STATIC_PLUGIN(Backend, TCPXO)
+#endif
 #ifdef STATIC_PLUGIN_LIBBLKIO
     NIXL_REGISTER_STATIC_PLUGIN(Backend, LIBBLKIO)
 #endif
