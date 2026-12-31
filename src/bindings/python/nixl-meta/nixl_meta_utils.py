@@ -58,11 +58,13 @@ def detect_cuda_major() -> int | None:
         if version is not None:
             return version
 
-    # cupy already imported: use it.
+    # cupy already imported: use it. A ROCm build of cupy reports the HIP version
+    # here (71726416 for HIP 7.17), which is not a CUDA version.
     cupy = sys.modules.get("cupy")
     if cupy is not None:
         try:
-            return cupy.cuda.runtime.runtimeGetVersion() // 1000
+            if not getattr(cupy.cuda.runtime, "is_hip", False):
+                return cupy.cuda.runtime.runtimeGetVersion() // 1000
         except Exception:
             pass
 

@@ -187,6 +187,18 @@ def use_cuda_torch(env, monkeypatch):
     monkeypatch.setattr(env.utils, "detect_cuda_major", env.real_detect_cuda_major)
 
 
+def use_cupy(env, monkeypatch, version, is_hip):
+    """An imported cupy, found by the real CUDA detection."""
+    cupy = types.ModuleType("cupy")
+    cupy.cuda = types.SimpleNamespace(
+        runtime=types.SimpleNamespace(is_hip=is_hip, runtimeGetVersion=lambda: version)
+    )
+    monkeypatch.setitem(sys.modules, "cupy", cupy)
+    # An earlier test may have imported cuda-python, which is asked before cupy.
+    monkeypatch.delitem(sys.modules, "cuda.bindings", raising=False)
+    monkeypatch.setattr(env.utils, "detect_cuda_major", env.real_detect_cuda_major)
+
+
 @pytest.mark.parametrize(
     "text, expected",
     [
@@ -702,6 +714,23 @@ def test_cuda_torch_without_backends_keeps_upstream_error(env, monkeypatch):
     with pytest.raises(ImportError) as excinfo:
         selected_backend()
     assert str(excinfo.value) == "detected CUDA 13 but nixl-cu13 is not installed"
+
+
+def test_rocm_cupy_is_not_a_cuda_stack(env, monkeypatch):
+    # cupy-rocm keeps the cupy.cuda API and returns the HIP version from it.
+    fake_torch("2.15.0+rocm10.2.0", hip="10.2")
+    use_cupy(env, monkeypatch, version=71726416, is_hip=True)
+    add_backend(env, "nixl_rocm10_2")
+    set_rocm_install(env, "10.2.0")
+    assert selected_backend() == "nixl_rocm10_2"
+
+
+def test_cuda_cupy_selects_cuda_backend(env, monkeypatch):
+    use_cupy(env, monkeypatch, version=13000, is_hip=False)
+    add_backend(env, "nixl_cu13")
+    add_backend(env, "nixl_rocm10_2")
+    set_rocm_install(env, "10.2.0")
+    assert selected_backend() == "nixl_cu13"
 
 
 def test_cuda_without_cuda_torch_keeps_upstream_error(env, monkeypatch):
