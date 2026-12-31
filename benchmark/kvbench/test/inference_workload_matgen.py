@@ -52,7 +52,7 @@ from dataclasses import dataclass
 from itertools import cycle
 from os import PathLike
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, Iterator, List, Optional
 
 import numpy as np
 import yaml
@@ -289,7 +289,7 @@ def gen_matrices_and_compute_time(
     decode_worker_config: WorkerConfig,
     flops_per_gpu: float = 1000 * 1e12,
     storage_only: bool = False,
-) -> List[TransferMatrix]:
+) -> Iterator[TransferMatrix]:
     """Generate communication matrices for all batches.
 
     Args:
@@ -300,8 +300,8 @@ def gen_matrices_and_compute_time(
         prefill_worker_config: Prefill worker configuration
         decode_worker_config: Decode worker configuration
 
-    Returns:
-        List of TransferMatrix objects
+    Yields:
+        One transfer matrix per batch, in worker order.
     """
     # Storage-only mode is driven by the explicit flag, not inferred from an
     # empty decode worker list (an empty list with storage_only=False would
@@ -343,9 +343,7 @@ def gen_matrices_and_compute_time(
         workers_coupling = [(pw, None) for pw in prefill_workers]
 
     workers_pool = cycle(workers_coupling)
-    matrices = []
-
-    for batch in tqdm(batches, desc="Generating matrices"):
+    for batch in batches:
         prefill_worker, decode_worker = next(workers_pool)
 
         if decode_worker is not None:
@@ -366,16 +364,12 @@ def gen_matrices_and_compute_time(
         compute_time = estimate_compute_time(
             batch, model_config, prefill_worker_config, flops_per_gpu
         )
-        matrix_obj = TransferMatrix(
+        yield TransferMatrix(
             matrix=mat,
             compute_time=compute_time,
             isl=batch.total_isl,
             sender_ranks=prefill_worker,
         )
-
-        matrices.append(matrix_obj)
-
-    return matrices
 
 
 def gen_matrix(
@@ -514,9 +508,6 @@ def main(
         mem_type: Memory type for storage operations (cuda, cpu)
         iters: Number of iterations per traffic pattern
         isolation_iters: Number of isolation iterations
-
-    Returns:
-        matrices
     """
     # storage_only and decode workers are mutually exclusive: a storage-only
     # workload has no decode side, while a workload with decode GPUs is not
@@ -628,7 +619,7 @@ def main(
     # Save matrices and metadata to files
     results_dir = results_dir or Path(f"matrices_{world_size}ranks")
     results_dir = Path(results_dir)
-    logger.info("Saving %d matrices to %s", len(matrices), results_dir)
+    logger.info("Saving %d matrices to %s", len(batches), results_dir)
 
     # Create directories
     results_dir.mkdir(parents=True, exist_ok=True)
@@ -664,7 +655,12 @@ def main(
         "isolation_iters": isolation_iters,
     }
 
-    for idx, matrix in enumerate(tqdm(matrices, desc="Saving traffic patterns")):
+    # Consume each dense matrix before generating the next. Only the selected
+    # prefill worker sends data, so all other ranks share the same output row.
+    zero_row = " ".join(["0"] * world_size) + "\n"
+    for idx, matrix in enumerate(
+        tqdm(matrices, total=len(batches), desc="Saving traffic patterns")
+    ):
         # Compute per-rank storage sizes (if storage enabled)
         has_read = False
         has_write = False
@@ -672,7 +668,6 @@ def main(
         write_sizes: List[str] = []
 
         if storage_enabled:
-            world_size = matrix.matrix.shape[0]
             read_sizes = ["0"] * world_size
             write_sizes = ["0"] * world_size
 
@@ -733,8 +728,12 @@ def main(
         with open(tp_path, "w") as f:
             if not storage_only:
                 f.write("[rdma]\n")
-                for row in matrix.matrix:
-                    f.write(" ".join(format_size(val) for val in row) + "\n")
+                senders = set(matrix.sender_ranks)
+                for rank, row in enumerate(matrix.matrix):
+                    if rank in senders:
+                        f.write(" ".join(format_size(val) for val in row) + "\n")
+                    else:
+                        f.write(zero_row)
             if has_read:
                 f.write("\n[read]\n")
                 f.write(" ".join(read_sizes) + "\n")
