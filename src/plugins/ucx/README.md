@@ -43,9 +43,9 @@ be `none`. Omit `ucx_error_handling_mode` or set it to `none`. If you set
 - **GDRCopy** is optional and recommended for CUDA GPU transfers.
 - For **CUDA** or **ROCm** buffers, build UCX with `--with-cuda` or
   `--with-rocm`, respectively.
-- Build UCX with `--enable-mt` when using a progress thread, dedicated transfer
-  threads, or `NIXL_THREAD_SYNC_RW`. NIXL checks each worker's thread mode at
-  creation and rejects a weaker mode.
+- Build UCX with `--enable-mt` for the device proxy, a progress thread,
+  dedicated transfer threads, or `NIXL_THREAD_SYNC_RW`. NIXL checks each
+  worker's thread mode at creation and rejects a weaker mode.
 
 ## Backend Initialization Options
 
