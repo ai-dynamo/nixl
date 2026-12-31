@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,7 +18,12 @@ from typing import Any, Dict, Optional
 import yaml  # type: ignore
 from models.model_config import ModelConfig
 from models.models import BaseModelArch
-from models.utils import get_precision_size, kv_heads_per_rank, kv_size_across_tp_ranks
+from models.utils import (
+    get_precision_size,
+    kv_heads_per_rank,
+    kv_size_across_tp_ranks,
+    layers_per_pp_rank,
+)
 
 
 class GptOss(BaseModelArch):
@@ -115,7 +120,9 @@ class GptOss(BaseModelArch):
             self.num_kv_heads, self.model_config.model.tp_size
         )
         if self.model_config.system.access_pattern == "block":
-            io_size = int(io_size * (self.num_layers / self.model_config.model.pp_size))
+            io_size *= layers_per_pp_rank(
+                self.num_layers, self.model_config.model.pp_size
+            )
 
         return int(io_size * page_size)
 

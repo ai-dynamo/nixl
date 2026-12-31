@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -42,6 +42,15 @@ def kv_heads_per_rank(num_kv_heads: int, tp_size: int) -> int:
     rank still keeps one full head.
     """
     return max(1, math.ceil(num_kv_heads / max(tp_size, 1)))
+
+
+def layers_per_pp_rank(num_layers: int, pp_size: int) -> int:
+    """Number of layers the largest pipeline parallel stage holds.
+
+    Pipeline parallelism splits the model by layer, so a stage never holds a
+    fraction of a layer.
+    """
+    return math.ceil(num_layers / max(pp_size, 1))
 
 
 def kv_size_across_tp_ranks(kv_size: int, num_kv_heads: int, tp_size: int) -> int:
