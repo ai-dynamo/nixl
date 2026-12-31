@@ -26,26 +26,19 @@
 #include <etcd/SyncClient.hpp>
 #include <etcd/Watcher.hpp>
 
-#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <exception>
-#include <functional>
-#include <future>
 #include <memory>
-#include <queue>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
-#include <vector>
 
 namespace {
 constexpr char default_namespace[] = "/nixl/agents/";
 constexpr auto sync_op_timeout = std::chrono::seconds(2);
-
-constexpr uint32_t default_priority = 10;
-constexpr uint32_t high_priority = 20;
 } // namespace
 
 // Hand-rolled etcd client (connection + watchers). Moved from the former
@@ -62,25 +55,10 @@ private:
         std::unique_ptr<etcd::Watcher> watcher_{nullptr};
     };
 
-    struct taskWithPriority {
-        uint32_t priority_ = default_priority;
-        // Assigned in submitTask. Smaller means submitted earlier.
-        uint64_t seq_ = 0;
-        std::function<void()> task_;
-    };
-
-    // Max-heap: higher priority first. Equal priorities are not equivalent;
-    // the earlier submission (smaller seq_) compares greater so it is popped
-    // first. That keeps sendLocal snapshots, and invalidateLocal, in
-    // submission order when several default-priority tasks are queued.
-    struct priorityLess {
-        bool
-        operator()(const taskWithPriority &a, const taskWithPriority &b) const {
-            if (a.priority_ != b.priority_) {
-                return a.priority_ < b.priority_;
-            }
-            return a.seq_ > b.seq_;
-        }
+    struct retryState {
+        std::unique_ptr<asio::steady_timer> timer_;
+        std::unique_ptr<etcd::Watcher> watcher_;
+        rev_t watch_index_ = 0;
     };
 
 private:
@@ -89,8 +67,8 @@ private:
     const std::string namespacePrefix_;
     const std::string agentName_;
     std::unordered_map<std::string, agentState> agentStates_;
-    std::priority_queue<taskWithPriority, std::vector<taskWithPriority>, priorityLess> taskQueue_;
-    uint64_t taskSeq_ = 0;
+    std::unordered_map<std::string, retryState> retryStates_;
+    std::mutex retryStatesMutex_;
     std::chrono::microseconds watchTimeout_;
     bool agentPrefixStored_ = false;
 
@@ -117,21 +95,6 @@ private:
         return NIXL_SUCCESS;
     }
 
-    void
-    processOneTask() {
-        if (taskQueue_.empty()) {
-            return;
-        }
-        auto task = std::move(taskQueue_.top().task_);
-        taskQueue_.pop();
-        try {
-            task();
-        }
-        catch (const std::exception &e) {
-            NIXL_ERROR << "Error processing task: " << e.what();
-        }
-    }
-
 public:
     // Builds the client object (no connection is established here; the gRPC
     // channel connects on first use). Throws only when the endpoint list itself
@@ -152,40 +115,20 @@ public:
     }
 
     void
-    submitTask(uint32_t priority, std::function<void()> task) {
-        // Order tasks by priority, so high-priority tasks can run before lower-priority
-        // ones. This allows an urgent event (i.e. invalidation of a remote agent due
-        // to a DELETE event) to run before pending lower-priority tasks (i.e. a fetch
-        // of remote metadata) to avoid the urgent event being blocked by continued stall
-        // of the lower-priority tasks.
-        //
-        // The implementation assumes that lambda captures posted to the I/O context are
-        // processed in order of submission.
-        // The following example illustrates how this works:
-        //   submitTask(default_priority, [] { NIXL_DEBUG << "Task 1"; sleep(10); });
-        //
-        // Task 1 is enqueued, and processOneTask() is posted to the I/O context.
-        // Because no other tasks are submitted, the task is processed immediately.
-        // The following tasks are submitted while Task 1 is still running:
-        //   submitTask(default_priority, [] { NIXL_DEBUG << "Task 2"; sleep(10); });
-        //   submitTask(high_priority, [] { NIXL_DEBUG << "Task 3"; });
-        //
-        // When Task 1 is finished, Task 2 is enqueued, and processOneTask() is posted to
-        // the I/O context. Note that the insertion of Task 3 is posted before the
-        // processOneTask() call posted by Task 2, so Task 3 will be enqueued before either
-        // task is processed. This allows Task 3 to run before Task 2. The execution order
-        // as seen from the I/O context is:
-        //   enqueue Task 2
-        //   enqueue Task 3
-        //   processOneTask() -> process Task 3
-        //   processOneTask() -> process Task 2
-        //
-        // Without this feature, Task 3 would run after Task 2, and the urgent event
-        // would be blocked by the long-running Task 2.
-        asio::post(backend_.ioContext_, [this, priority, task = std::move(task)]() {
-            taskQueue_.emplace(priority, taskSeq_++, std::move(task));
-            asio::post(backend_.ioContext_, [this]() { processOneTask(); });
-        });
+    stop() {
+        std::unordered_map<std::string, retryState> pending_retries;
+        {
+            std::lock_guard<std::mutex> lock(retryStatesMutex_);
+            pending_retries = std::move(retryStates_);
+        }
+        for (const auto &[_, retry_state] : pending_retries) {
+            if (retry_state.timer_) {
+                retry_state.timer_->cancel();
+            }
+            if (retry_state.watcher_) {
+                retry_state.watcher_->Cancel();
+            }
+        }
     }
 
     // First store round-trip, run once at start-up: it both announces this agent
@@ -295,58 +238,122 @@ public:
         }
     }
 
-    nixl_status_t
+    void
     waitForMetadataFromEtcd(const std::string &remote_agent,
                             const std::string &metadata_label,
-                            nixl_blob_t &remote_metadata,
-                            rev_t &revision,
-                            rev_t &watch_index) {
+                            rev_t watch_index) {
         const std::string metadata_key = makeKey(remote_agent, metadata_label);
         NIXL_DEBUG << "Metadata not found, setting up watch for: " << metadata_key;
 
         try {
-            std::promise<nixl_status_t> ret_prom;
-            auto future = ret_prom.get_future();
-            std::atomic<bool> promise_set{false};
+            std::lock_guard<std::mutex> lock(retryStatesMutex_);
+            if (retryStates_.contains(metadata_key)) {
+                NIXL_DEBUG << "Metadata already being fetched, skipping watch for: "
+                           << metadata_key;
+                return;
+            }
 
-            auto watcher_callback = [&](etcd::Response response) -> void {
-                if (promise_set.exchange(true)) {
-                    NIXL_DEBUG << "Ignoring subsequent watch event for key: " << metadata_key;
-                    return;
-                }
+            retryState retry_state;
+            retry_state.watch_index_ = watch_index;
+            retry_state.timer_ = std::make_unique<asio::steady_timer>(backend_.ioContext_);
+            retry_state.timer_->expires_after(watchTimeout_);
+            retry_state.timer_->async_wait(
+                [this, remote_agent, metadata_key, watch_index](const asio::error_code &error) {
+                    if (!error) {
+                        std::unique_ptr<etcd::Watcher> watcher;
+                        {
+                            std::lock_guard<std::mutex> lock(retryStatesMutex_);
+                            auto itor = retryStates_.find(metadata_key);
+                            if (itor != retryStates_.end() &&
+                                itor->second.watch_index_ == watch_index) {
+                                NIXL_ERROR << "Watch timed out for key: " << metadata_key;
+                                NIXL_ERROR << "Failed to fetch metadata from etcd for agent: "
+                                           << remote_agent;
+                                watcher = std::move(itor->second.watcher_);
+                                retryStates_.erase(itor);
+                            }
+                        }
+                        if (watcher) {
+                            watcher->Cancel();
+                            watcher.reset();
+                        }
+                    }
+                });
+
+            auto watcher_callback = [this, remote_agent, metadata_label, metadata_key, watch_index](
+                                        etcd::Response response) -> void {
+                bool ok = true;
                 if (!response.is_ok()) {
                     NIXL_ERROR << "Watch failed for key: " << metadata_key << " : "
                                << response.error_message();
-                    ret_prom.set_value(NIXL_ERR_BACKEND);
-                    return;
-                }
-                if (response.action() == "delete") {
+                    ok = false;
+                } else if (response.action() == "delete") {
                     NIXL_ERROR << "Watch response: metadata key deleted: " << metadata_key;
-                    ret_prom.set_value(NIXL_ERR_INVALID_PARAM);
+                    ok = false;
+                } else if (response.value().as_string().empty()) {
+                    NIXL_INFO << "Watch response: metadata key is empty: " << metadata_key
+                              << "; continuing to wait for new value";
                     return;
                 }
-                remote_metadata = response.value().as_string();
-                revision = response.value().modified_index();
-                watch_index = response.index();
+
+                std::unique_ptr<etcd::Watcher> watcher;
+                {
+                    std::lock_guard<std::mutex> lock(retryStatesMutex_);
+                    auto itor = retryStates_.find(metadata_key);
+                    if (itor != retryStates_.end() && itor->second.watch_index_ == watch_index) {
+                        watcher = std::move(itor->second.watcher_);
+                        itor->second.timer_->cancel();
+                        retryStates_.erase(itor);
+                    }
+                }
+                if (!watcher) {
+                    NIXL_DEBUG << "Ignoring subsequent watch event for key: " << metadata_key;
+                    return;
+                }
+
+                if (!ok) {
+                    NIXL_ERROR << "Failed to fetch metadata from etcd for agent: " << remote_agent;
+                    if (watcher) {
+                        asio::post(backend_.ioContext_, [watcher = std::move(watcher)]() mutable {
+                            watcher->Cancel();
+                            watcher.reset();
+                        });
+                    }
+                    return;
+                }
+
+                nixl_blob_t remote_metadata = response.value().as_string();
+                rev_t revision = response.value().modified_index();
+                rev_t response_index = response.index();
                 NIXL_DEBUG << "Watch response: metadata key fetched: " << metadata_key;
-                ret_prom.set_value(NIXL_SUCCESS);
+
+                asio::post(backend_.ioContext_,
+                           [this,
+                            watcher = std::move(watcher),
+                            remote_agent,
+                            metadata_label,
+                            remote_metadata,
+                            revision,
+                            response_index]() mutable {
+                               if (watcher) {
+                                   watcher->Cancel();
+                                   watcher.reset();
+                               }
+                               processFetchResult(remote_agent,
+                                                  metadata_label,
+                                                  remote_metadata,
+                                                  revision,
+                                                  response_index);
+                           });
             };
 
-            auto watcher = etcd::Watcher(*etcd_, metadata_key, watch_index, watcher_callback);
+            retry_state.watcher_ = std::make_unique<etcd::Watcher>(
+                *etcd_, metadata_key, watch_index, std::move(watcher_callback));
 
-            const auto status = future.wait_for(watchTimeout_);
-            // Cancel before returning so the callback cannot fire after the
-            // stack locals it captures by reference go out of scope.
-            watcher.Cancel();
-            if (status == std::future_status::timeout) {
-                NIXL_ERROR << "Watch timed out for key: " << metadata_key;
-                return NIXL_ERR_BACKEND;
-            }
-            return future.get();
+            retryStates_.emplace(metadata_key, std::move(retry_state));
         }
         catch (const std::exception &e) {
             NIXL_ERROR << "Error watching etcd for key: " << metadata_key << " : " << e.what();
-            return NIXL_ERR_BACKEND;
         }
     }
 
@@ -358,15 +365,11 @@ public:
         rev_t watch_index = 0;
         nixl_status_t ret = fetchMetadataFromEtcd(
             remote_agent, metadata_label, remote_metadata, revision, watch_index);
-        if (ret != NIXL_SUCCESS) {
-            ret = waitForMetadataFromEtcd(
-                remote_agent, metadata_label, remote_metadata, revision, watch_index);
-        }
         if (ret == NIXL_SUCCESS) {
             processFetchResult(
                 remote_agent, metadata_label, remote_metadata, revision, watch_index);
         } else {
-            NIXL_ERROR << "Failed to fetch metadata from etcd for agent: " << remote_agent;
+            waitForMetadataFromEtcd(remote_agent, metadata_label, watch_index);
         }
     }
 
@@ -471,7 +474,7 @@ public:
                     }
                 }
                 if (max_delete_rev > 0) {
-                    submitTask(high_priority, [this, agent_name, max_delete_rev]() {
+                    asio::post(backend_.ioContext_, [this, agent_name, max_delete_rev]() {
                         invalidateAgent(agent_name, max_delete_rev);
                     });
                 }
@@ -546,11 +549,13 @@ nixlEtcdMetadataBackend::start() {
     // Announcing here rather than in the constructor keeps network I/O off agent
     // construction; queueing it rather than waiting for the first publish still
     // surfaces an unreachable store at bring-up.
-    client_->submitTask(default_priority, [this] { (void)client_->announceAgent(); });
+    asio::post(ioContext_, [this] { (void)client_->announceAgent(); });
 }
 
 void
-nixlEtcdMetadataBackend::stop() {}
+nixlEtcdMetadataBackend::stop() {
+    client_->stop();
+}
 
 nixl_status_t
 nixlEtcdMetadataBackend::sendLocal(const nixl_opt_args_t * /*extra_params*/) {
@@ -560,7 +565,7 @@ nixlEtcdMetadataBackend::sendLocal(const nixl_opt_args_t * /*extra_params*/) {
         return ret;
     }
     const std::string agent = ctx_.agentName();
-    client_->submitTask(default_priority, [this, agent, blob = std::move(blob)]() {
+    asio::post(ioContext_, [this, agent, blob = std::move(blob)]() {
         (void)client_->storeMetadataInEtcd(agent, default_metadata_label, blob);
     });
     return NIXL_SUCCESS;
@@ -580,7 +585,7 @@ nixlEtcdMetadataBackend::sendLocalPartial(const nixl_reg_dlist_t &descs,
     }
     const std::string agent = ctx_.agentName();
     const std::string label = extra_params->metadataLabel;
-    client_->submitTask(default_priority, [this, agent, label, blob = std::move(blob)]() {
+    asio::post(ioContext_, [this, agent, label, blob = std::move(blob)]() {
         (void)client_->storeMetadataInEtcd(agent, label, blob);
     });
     return NIXL_SUCCESS;
@@ -592,7 +597,7 @@ nixlEtcdMetadataBackend::fetchRemote(const std::string &remote_name,
     const std::string label = (extra_params && !extra_params->metadataLabel.empty()) ?
         extra_params->metadataLabel :
         default_metadata_label;
-    client_->submitTask(default_priority, [this, remote_name, label]() {
+    asio::post(ioContext_, [this, remote_name, label]() {
         client_->fetchOrWaitForMetadataFromEtcd(remote_name, label);
     });
     return NIXL_SUCCESS;
@@ -601,8 +606,7 @@ nixlEtcdMetadataBackend::fetchRemote(const std::string &remote_name,
 nixl_status_t
 nixlEtcdMetadataBackend::invalidateLocal(const nixl_opt_args_t * /*extra_params*/) {
     const std::string agent = ctx_.agentName();
-    client_->submitTask(default_priority,
-                        [this, agent]() { (void)client_->removeMetadataFromEtcd(agent); });
+    asio::post(ioContext_, [this, agent]() { (void)client_->removeMetadataFromEtcd(agent); });
     return NIXL_SUCCESS;
 }
 
