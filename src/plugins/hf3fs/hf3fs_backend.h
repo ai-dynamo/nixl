@@ -105,6 +105,7 @@ class nixlH3fsThreadStatus {
         std::atomic<nixl_status_t> error_status{NIXL_SUCCESS};
         std::string error_message = "";
         std::atomic<bool> stop_thread{false};
+        std::atomic<bool> thread_exited{false};
 
         nixlH3fsThreadStatus() = default;
 };

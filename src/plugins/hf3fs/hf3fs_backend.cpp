@@ -276,6 +276,7 @@ void nixlHf3fsEngine::cleanupIOThread(nixlHf3fsBackendReqH *handle) const
         handle->io_status.error_status = NIXL_SUCCESS;
         handle->io_status.error_message = "";
         handle->io_status.stop_thread.store(false, std::memory_order_relaxed);
+        handle->io_status.thread_exited.store(false, std::memory_order_relaxed);
     }
 }
 
@@ -444,8 +445,9 @@ void nixlHf3fsEngine::waitForIOsThread(void* handle, void *utils)
 
     // After an error, keep draining completions so that no in-flight I/O
     // can still access caller buffers when checkXfer() returns the error.
-    // The error_status is published immediately so checkXfer() sees it;
-    // cleanupIOThread() will join this thread, blocking until drain finishes.
+    // The error_status is published immediately so checkXfer() sees it.
+    // If waitForIOs() itself fails, the thread cannot drain and exits early;
+    // thread_exited lets checkXfer() detect this and return the error.
     bool seen_error = false;
 
     while (true) {
@@ -528,6 +530,7 @@ void nixlHf3fsEngine::waitForIOsThread(void* handle, void *utils)
         }
     }
 
+    io_status->thread_exited.store(true, std::memory_order_release);
     delete[] cqes;
 }
 
@@ -544,21 +547,23 @@ nixl_status_t nixlHf3fsEngine::checkXfer(nixlBackendReqH* handle) const
             "Error: io thread is not initialized in checkXfer");
     }
 
-    // Dual loads without joining locking is ok here because Agent-level locking does
-    // not allow submitted_ios to change via postXfer() concurrently to this function.
-    // Check completion first so that checkXfer() never blocks: when an error
-    // occurs the IO thread keeps draining, and we return NIXL_IN_PROG until
-    // all submitted IOs are accounted for.
+    // Dual loads without joint locking is ok here because Agent-level locking
+    // does not allow submitted_ios to change via postXfer() concurrently.
+    // When an error occurs the IO thread keeps draining, so we return
+    // NIXL_IN_PROG until all submitted IOs are accounted for.  If the IO
+    // thread itself exits early (e.g. waitForIOs failure), thread_exited
+    // lets us fall through to the error check instead of blocking forever.
     if (hf3fs_handle->completed_ios.load(std::memory_order_acquire) <
         hf3fs_handle->submitted_ios.load(std::memory_order_relaxed)) {
-        return NIXL_IN_PROG;
+        if (!hf3fs_handle->io_status.thread_exited.load(std::memory_order_acquire)) {
+            return NIXL_IN_PROG;
+        }
     }
 
-    // All IOs complete.  Check for an error (the IO thread stores error_status
-    // with release before incrementing completed_ios with release, so the
-    // acquire load on completed_ios above makes this visible).
-    // Thread safe because error_message is written before error_status is
-    // updated, and neither is changed after the first error.
+    // All IOs complete, or the thread exited early.  Check for an error.
+    // error_message is written before error_status is published (with
+    // release), and the seen_error guard ensures neither field changes
+    // after the first error.  The acquire loads above make them visible.
     const nixl_status_t error_status =
         hf3fs_handle->io_status.error_status.load(std::memory_order_acquire);
     if (error_status != NIXL_SUCCESS) {
