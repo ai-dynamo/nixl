@@ -22,6 +22,7 @@
 
 #include <chrono>
 #include <unistd.h>
+#include <utils/common/nixl_log.h>
 
 // Null runtime for storage backends that don't need ETCD
 class xferBenchNullRT : public xferBenchRT {
@@ -88,7 +89,7 @@ static xferBenchRT *
 createRT(std::atomic<int> *terminate) {
     // For storage backends without ETCD endpoints, use null runtime
     if (xferBenchConfig::isStorageBackend() && xferBenchConfig::etcd_endpoints.empty()) {
-        std::cout << "Using null runtime for storage backend without ETCD" << std::endl;
+        NIXL_INFO << "Using null runtime for storage backend without ETCD";
         return new xferBenchNullRT();
     }
 
@@ -104,7 +105,7 @@ createRT(std::atomic<int> *terminate) {
                                 std::chrono::milliseconds(xferBenchConfig::etcd_barrier_poll_ms),
                                 std::chrono::milliseconds(xferBenchConfig::etcd_msg_poll_ms));
         if (etcd_rt->setup() != 0) {
-            std::cerr << "Failed to setup ETCD runtime" << std::endl;
+            NIXL_ERROR << "Failed to setup ETCD runtime";
             delete etcd_rt;
             exit(EXIT_FAILURE);
         }
@@ -114,8 +115,7 @@ createRT(std::atomic<int> *terminate) {
 
     if (xferBenchConfig::runtime_type == XFERBENCH_RT_ASIO) {
         if (total != 2) {
-            std::cerr << "Invalid total " << total << " for ASIO runtime -- supports only 2"
-                      << std::endl;
+            NIXL_ERROR << "Invalid total " << total << " for ASIO runtime -- supports only 2";
             exit(EXIT_FAILURE);
         }
         return new xferBenchAsioRT(xferBenchConfig::asio_address,
@@ -123,7 +123,7 @@ createRT(std::atomic<int> *terminate) {
                                    std::chrono::seconds(xferBenchConfig::asio_recv_timeout_s));
     }
 
-    std::cerr << "Invalid runtime: " << xferBenchConfig::runtime_type << std::endl;
+    NIXL_ERROR << "Invalid runtime: " << xferBenchConfig::runtime_type;
     exit(EXIT_FAILURE);
 }
 
@@ -132,7 +132,7 @@ createRT(std::atomic<int> *terminate) {
 int
 xferBenchWorker::synchronize(const bool finishing) {
     if (rt->barrier("sync", finishing) != 0) {
-        std::cerr << "Failed to synchronize" << std::endl;
+        NIXL_ERROR << "Failed to synchronize";
         // Best-effort cleanup of non-leased etcd keys (e.g. the "size" key)
         // so they don't poison subsequent runs in the same benchmark_group.
         rt->cleanupForExit();
@@ -152,7 +152,7 @@ xferBenchWorker::xferBenchWorker() {
 
     rt = createRT(&terminate);
     if (!rt) {
-        std::cerr << "Failed to create runtime object" << std::endl;
+        NIXL_ERROR << "Failed to create runtime object";
         exit(EXIT_FAILURE);
     }
 

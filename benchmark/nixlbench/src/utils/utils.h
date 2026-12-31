@@ -29,6 +29,7 @@
 #include <optional>
 #include <nixl_types.h>
 #include <toml++/toml.hpp>
+#include <utils/common/nixl_log.h>
 #include <utils/common/nixl_time.h>
 #include "runtime/runtime.h"
 
@@ -36,39 +37,39 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 
-#define CHECK_CUDA_ERROR(result, message)                                       \
-    do {                                                                        \
-        const auto _r = (result);                                               \
-        if (_r != cudaSuccess) {                                                \
-            std::cerr << "CUDA: " << message << " (Error code: " << _r << " - " \
-                      << cudaGetErrorString(_r) << ")" << std::endl;            \
-            exit(EXIT_FAILURE);                                                 \
-        }                                                                       \
+#define CHECK_CUDA_ERROR(result, message)                                        \
+    do {                                                                         \
+        const auto _r = (result);                                                \
+        if (_r != cudaSuccess) {                                                 \
+            NIXL_ERROR << "CUDA: " << message << " (Error code: " << _r << " - " \
+                       << cudaGetErrorString(_r) << ")";                         \
+            exit(EXIT_FAILURE);                                                  \
+        }                                                                        \
     } while (0)
 
-#define CHECK_CUDA_DRIVER_ERROR(result, message)                                       \
-    do {                                                                               \
-        const auto _r = (result);                                                      \
-        if (_r != CUDA_SUCCESS) {                                                      \
-            const char *error_str;                                                     \
-            cuGetErrorString(_r, &error_str);                                          \
-            std::cerr << "CUDA Driver: " << message << " (Error code: " << _r << " - " \
-                      << error_str << ")" << std::endl;                                \
-            exit(EXIT_FAILURE);                                                        \
-        }                                                                              \
+#define CHECK_CUDA_DRIVER_ERROR(result, message)                                        \
+    do {                                                                                \
+        const auto _r = (result);                                                       \
+        if (_r != CUDA_SUCCESS) {                                                       \
+            const char *error_str;                                                      \
+            cuGetErrorString(_r, &error_str);                                           \
+            NIXL_ERROR << "CUDA Driver: " << message << " (Error code: " << _r << " - " \
+                       << error_str << ")";                                             \
+            exit(EXIT_FAILURE);                                                         \
+        }                                                                               \
     } while (0)
 
 #elif HAVE_ROCM
 #include <hip/hip_runtime.h>
 
-#define CHECK_HIP_ERROR(result, message)                                       \
-    do {                                                                       \
-        const auto _r = (result);                                              \
-        if (_r != hipSuccess) {                                                \
-            std::cerr << "HIP: " << message << " (Error code: " << _r << " - " \
-                      << hipGetErrorString(_r) << ")" << std::endl;            \
-            exit(EXIT_FAILURE);                                                \
-        }                                                                      \
+#define CHECK_HIP_ERROR(result, message)                                        \
+    do {                                                                        \
+        const auto _r = (result);                                               \
+        if (_r != hipSuccess) {                                                 \
+            NIXL_ERROR << "HIP: " << message << " (Error code: " << _r << " - " \
+                       << hipGetErrorString(_r) << ")";                         \
+            exit(EXIT_FAILURE);                                                 \
+        }                                                                       \
     } while (0)
 
 #endif
@@ -468,8 +469,6 @@ private:
     buildCommonAzCliBlobParams(const std::string &blob_name);
 
 public:
-    static bool
-    debugEnabled(); // Whether NIXLBENCH_LOG_LEVEL is DEBUG or TRACE
     static void
     setRT(xferBenchRT *rt);
     static void

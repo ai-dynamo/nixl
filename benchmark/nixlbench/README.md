@@ -1423,6 +1423,9 @@ ip link show  # For Ethernet devices
 # Test UCX
 ucx_info -d  # List UCX devices
 
+export NIXL_LOG_LEVEL=DEBUG # Verbose NIXL and nixlbench logging (default: WARN)
+export NIXL_LOG_FILE=/tmp/nixl.%h.%p.log # Also write the log to one file per process
+
 export UCX_LOG_LEVEL=DEBUG # Verbose UCX logging (process-wide, no NIXL_UCX_ form)
 
 export NIXL_UCX_PROTO_INFO=y # See transport used by UCX

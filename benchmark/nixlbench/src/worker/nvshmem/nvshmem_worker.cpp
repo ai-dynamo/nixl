@@ -18,16 +18,16 @@
 #include "worker/nvshmem/nvshmem_worker.h"
 #include "runtime/runtime.h"
 #include "utils/utils.h"
-#include <iostream>
 #include <cstring>
+#include <utils/common/nixl_log.h>
 
 #if HAVE_NVSHMEM && HAVE_CUDA
-#define CHECK_NVSHMEM_ERROR(result, message)                                                       \
-    do {                                                                                           \
-        if (0 != result) {                                                                         \
-            std::cerr << "NVSHMEM: " << message << " (Error code: " << result << ")" << std::endl; \
-            exit(EXIT_FAILURE);                                                                    \
-        }                                                                                          \
+#define CHECK_NVSHMEM_ERROR(result, message)                                           \
+    do {                                                                               \
+        if (0 != result) {                                                             \
+            NIXL_ERROR << "NVSHMEM: " << message << " (Error code: " << result << ")"; \
+            exit(EXIT_FAILURE);                                                        \
+        }                                                                              \
     } while (0)
 
 xferBenchNvshmemWorker::xferBenchNvshmemWorker() : xferBenchWorker() {
@@ -39,8 +39,8 @@ xferBenchNvshmemWorker::xferBenchNvshmemWorker() : xferBenchWorker() {
         return; // NVSHMEM not yet initialized
     }
 
-    std::cout << "Runtime " << xferBenchConfig::runtime_type << " not supported for NVSHMEM worker"
-              << std::endl;
+    NIXL_ERROR << "Runtime " << xferBenchConfig::runtime_type
+               << " not supported for NVSHMEM worker";
     exit(EXIT_FAILURE);
 }
 
@@ -55,8 +55,7 @@ xferBenchNvshmemWorker::initBasicDescNvshmem(size_t buffer_size, int mem_dev_id)
 
     addr = nvshmem_malloc(buffer_size);
     if (!addr) {
-        std::cerr << "Failed to allocate " << buffer_size << " bytes of NVSHMEM memory"
-                  << std::endl;
+        NIXL_ERROR << "Failed to allocate " << buffer_size << " bytes of NVSHMEM memory";
         return std::nullopt;
     }
 
@@ -80,7 +79,7 @@ xferBenchNvshmemWorker::allocateMemory(int num_threads) {
     size_t i, buffer_size, num_devices = 0;
 
     if (1 != num_threads) {
-        std::cerr << "NVSHMEM: Only 1 thread is supported for now" << std::endl;
+        NIXL_ERROR << "NVSHMEM: Only 1 thread is supported for now";
         exit(EXIT_FAILURE);
     }
 

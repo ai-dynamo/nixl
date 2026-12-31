@@ -60,6 +60,9 @@ if not nixl_lib.found() or not nixl_build.found() or not nixl_serdes.found()
     error('NIXL Libraries not found. Exiting.')
 endif
 
+nixl_log_pc = nixl_lib_path / 'nixl/nixl-log.pc'
+nixl_log = dependency(nixl_log_pc, method: 'pkg-config')
+
 # CUDA (always probed; independent of ROCm)
 cuda_available = false
 if cuda_lib_path == ''
@@ -418,7 +421,7 @@ configure_file(
     install_dir: get_option('includedir') / 'nixlbench'
 )
 
-deps = [nixl_lib, nixl_build, nixl_serdes, openmp_dep, gflags_dep, tomlplusplus_dep, asio_dep]
+deps = [nixl_lib, nixl_build, nixl_serdes, nixl_log, openmp_dep, gflags_dep, tomlplusplus_dep, asio_dep]
 args = []
 if raw_cli_available
     deps += [cli11_dep]
@@ -491,6 +494,8 @@ if nvshmem_available
 
     nvcc_command = [nvcc, nvcc_args, '-o', '@OUTPUT@', '@INPUT@']
     nvcc_command += nvcc_cmd_files
+    nvcc_command += run_command('pkg-config', '--cflags-only-I', '--libs', nixl_log_pc,
+                                check: true).stdout().split()
 
     nixlbench_target = custom_target('nixlbench',
         input: 'src/main.cpp',

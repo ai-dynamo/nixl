@@ -57,6 +57,7 @@ if gtest_dep.found()
 
   nixlbench_test_env = environment()
   nixlbench_test_env.set('NIXLBENCH_BINARY', nixlbench_target.full_path())
+  nixlbench_test_env.set('NIXL_LOG_LEVEL', 'INFO')
   nixlbench_test_env.set('NIXL_PLUGIN_DIR', join_paths(nixl_lib_path, 'plugins'))
   test('nixlbench_tests', nixlbench_tests,
        env: nixlbench_test_env,

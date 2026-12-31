@@ -19,6 +19,7 @@
 #include <iostream>
 #include <nixl.h>
 #include <sys/time.h>
+#include <utils/common/nixl_log.h>
 #include "utils/utils.h"
 #include "utils/memos_buffer.h"
 #if HAVE_RAW_CLI
@@ -146,7 +147,7 @@ processBatchSizes(xferBenchWorker &worker,
             createTransferDescLists(worker, iov_lists, block_size, effective_batch, num_threads);
 
         if (worker.isTarget() && xferBenchConfig::isStorageBackend()) {
-            std::cerr << "storage backend should be always an initiator" << std::endl;
+            NIXL_ERROR << "storage backend should be always an initiator";
             return EXIT_FAILURE;
         }
 
@@ -192,7 +193,7 @@ createWorker() {
     if (xferBenchConfig::worker_type == XFERBENCH_WORKER_NIXL) {
         std::vector<std::string> devices = xferBenchConfig::parseDeviceList();
         if (devices.empty()) {
-            std::cerr << "Failed to parse device list" << std::endl;
+            NIXL_ERROR << "Failed to parse device list";
             return nullptr;
         }
         return std::make_unique<xferBenchNixlWorker>(devices);
@@ -200,11 +201,11 @@ createWorker() {
 #if HAVE_NVSHMEM && HAVE_CUDA
         return std::make_unique<xferBenchNvshmemWorker>();
 #else
-        std::cerr << "NVSHMEM worker requested but NVSHMEM or CUDA is not available" << std::endl;
+        NIXL_ERROR << "NVSHMEM worker requested but NVSHMEM or CUDA is not available";
         return nullptr;
 #endif
     } else {
-        std::cerr << "Unsupported worker type: " << xferBenchConfig::worker_type << std::endl;
+        NIXL_ERROR << "Unsupported worker type: " << xferBenchConfig::worker_type;
         return nullptr;
     }
 }
@@ -227,7 +228,7 @@ runBenchmark() {
     // Ensure all processes are ready before exchanging metadata
     ret = worker_ptr->synchronizeStart();
     if (0 != ret) {
-        std::cerr << "Failed to synchronize all processes" << std::endl;
+        NIXL_ERROR << "Failed to synchronize all processes";
         return EXIT_FAILURE;
     }
 
@@ -237,8 +238,8 @@ runBenchmark() {
     if (iov_lists.empty() ||
         (xferBenchConfig::backend == XFERBENCH_BACKEND_DOCA_MEMOS &&
          iov_lists.size() != static_cast<size_t>(num_workers))) {
-        std::cerr << "Failed to initialize worker buffer partitions: got " << iov_lists.size()
-                  << " lists for " << num_workers << " workers" << std::endl;
+        NIXL_ERROR << "Failed to initialize worker buffer partitions: got " << iov_lists.size()
+                   << " lists for " << num_workers << " workers";
         return EXIT_FAILURE;
     }
     auto mem_guard = make_scope_guard([&] { worker_ptr->deallocateMemory(iov_lists); });

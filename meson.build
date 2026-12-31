@@ -683,6 +683,24 @@ else
   summary({'Abseil source': 'system'}, section: 'Dependencies')
 endif
 
+if get_option('install_headers')
+  if absl_use_subproject
+    # Bundled headers should not be part of the default include path.
+    absl_dir = 'subprojects/abseil-cpp-@0@/absl'.format(abseil_proj.get_variable('absl_log_dep').version())
+    absl_not_headers = run_command('find', meson.project_source_root() / absl_dir, '-type', 'f',
+                                   '!', '-name', '*.h', '!', '-name', '*.inc', '-printf', '%P\n',
+                                   check: true).stdout().strip().split('\n')
+    install_subdir(absl_dir, install_dir: get_option('includedir') / 'nixl_absl',
+                   exclude_files: absl_not_headers)
+    nixl_log_pc = {'subdirs': ['.', 'nixl_absl'], 'libraries': nixl_absl_lib}
+  else
+    nixl_log_pc = {'requires': 'absl_log = ' + absl_log_dep.version()}
+  endif
+  # nixl-log.pc should not be discoverable in the pkg-config search path.
+  import('pkgconfig').generate(name: 'nixl-log', description: 'NIXL log macros',
+                               install_dir: get_option('libdir') / 'nixl', kwargs: nixl_log_pc)
+endif
+
 nixl_inc_dirs = include_directories('src/api/cpp', 'src/api/cpp/backend', 'src/infra', 'src/core', 'src/core/telemetry')
 nixl_device_inc_dirs = include_directories('src/api/device')
 plugins_inc_dirs = include_directories('src/plugins')

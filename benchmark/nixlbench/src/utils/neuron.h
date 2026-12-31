@@ -19,7 +19,7 @@
 #ifndef __NEURON_H
 #define __NEURON_H
 
-#include <iostream>
+#include <utils/common/nixl_log.h>
 
 /* Return the number of visible neuron cores, or -1 if neuron library
    is not available at runtime */
@@ -41,13 +41,13 @@ neuronMemcpy(void *dest, const void *src, size_t count, neuronMemcpyKind kind);
 int
 neuronMemset(void *addr, int val, size_t count);
 
-#define CHECK_NEURON_ERROR(result, message)                                                   \
-    do {                                                                                      \
-        const auto _r = (result);                                                             \
-        if (_r != 0) {                                                                        \
-            std::cerr << "NEURON: " << message << " (Error code: " << _r << ")" << std::endl; \
-            exit(EXIT_FAILURE);                                                               \
-        }                                                                                     \
+#define CHECK_NEURON_ERROR(result, message)                                       \
+    do {                                                                          \
+        const auto _r = (result);                                                 \
+        if (_r != 0) {                                                            \
+            NIXL_ERROR << "NEURON: " << message << " (Error code: " << _r << ")"; \
+            exit(EXIT_FAILURE);                                                   \
+        }                                                                         \
     } while (0)
 
 

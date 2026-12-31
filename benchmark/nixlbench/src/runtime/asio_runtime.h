@@ -25,7 +25,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
-#include <iostream>
 #include <list>
 #include <memory>
 #include <stdexcept>
@@ -33,6 +32,7 @@
 #include <thread>
 
 #include <asio.hpp>
+#include <utils/common/nixl_log.h>
 
 #include "runtime.h"
 
@@ -212,7 +212,7 @@ private:
             result->listen();
         }
         catch (...) {
-            std::cout << "ASIO runtime bind/listen error -- using connect() instead" << std::endl;
+            NIXL_INFO << "ASIO runtime bind/listen error -- using connect() instead";
             return {};
         }
 

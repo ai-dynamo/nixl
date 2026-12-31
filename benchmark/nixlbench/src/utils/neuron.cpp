@@ -26,13 +26,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <iostream>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <system_error>
 #include <tuple>
 #include <vector>
+#include <utils/common/nixl_log.h>
 
 namespace {
 
@@ -202,18 +202,18 @@ neuronCoreCount() {
             const char *visible_cores = getenv("NEURON_RT_VISIBLE_CORES");
             if (!num_cores && !visible_cores) {
                 if (setenv("NEURON_RT_NUM_CORES", "1", 0) != 0) {
-                    std::cerr << "nixlbench: failed to set NEURON_RT_NUM_CORES" << std::endl;
+                    NIXL_ERROR << "nixlbench: failed to set NEURON_RT_NUM_CORES";
                     return -1;
                 }
-                std::cerr << "nixlbench: SG mode — set NEURON_RT_NUM_CORES=1" << std::endl;
+                NIXL_WARN << "nixlbench: SG mode — set NEURON_RT_NUM_CORES=1";
             } else if ((visible_cores &&
                         (std::strchr(visible_cores, ',') || std::strchr(visible_cores, '-'))) ||
                        (!visible_cores && num_cores && parseCoreCount(num_cores) > 1)) {
                 // NEURON_RT_VISIBLE_CORES takes precedence over NEURON_RT_NUM_CORES.
-                std::cerr << "nixlbench: SG mode uses only the first core (vnc=0), but "
+                NIXL_WARN << "nixlbench: SG mode uses only the first core (vnc=0), but "
                           << (visible_cores ? "NEURON_RT_VISIBLE_CORES=" : "NEURON_RT_NUM_CORES=")
                           << (visible_cores ? visible_cores : num_cores)
-                          << " scopes more cores; extras will be unused" << std::endl;
+                          << " scopes more cores; extras will be unused";
             }
         }
 
@@ -276,14 +276,14 @@ neuronMemcpy(void *dest, const void *src, size_t count, neuronMemcpyKind kind) {
     const void *device_addr = (kind == neuronMemcpyHostToDevice) ? dest : src;
     auto [tensor, offset, alloc_size] = findTensorForVA(device_addr);
     if (tensor == nullptr) {
-        std::cerr << "neuronMemcpy: no allocation found for VA " << device_addr
-                  << " (kind=" << (kind == neuronMemcpyHostToDevice ? "H2D" : "D2H")
-                  << ", count=" << count << ")" << std::endl;
+        NIXL_ERROR << "neuronMemcpy: no allocation found for VA " << device_addr
+                   << " (kind=" << (kind == neuronMemcpyHostToDevice ? "H2D" : "D2H")
+                   << ", count=" << count << ")";
         return -1;
     }
     if (count > alloc_size - offset) {
-        std::cerr << "neuronMemcpy: access out of bounds (offset=" << offset << ", count=" << count
-                  << ", alloc_size=" << alloc_size << ")" << std::endl;
+        NIXL_ERROR << "neuronMemcpy: access out of bounds (offset=" << offset << ", count=" << count
+                   << ", alloc_size=" << alloc_size << ")";
         return -1;
     }
 
@@ -294,10 +294,10 @@ neuronMemcpy(void *dest, const void *src, size_t count, neuronMemcpyKind kind) {
         status = nrt_tensor_read(tensor, dest, offset, count);
     }
     if (status != 0) {
-        std::cerr << "neuronMemcpy: "
-                  << (kind == neuronMemcpyHostToDevice ? "nrt_tensor_write" : "nrt_tensor_read")
-                  << " failed with status " << status << " (offset=" << offset
-                  << ", count=" << count << ")" << std::endl;
+        NIXL_ERROR << "neuronMemcpy: "
+                   << (kind == neuronMemcpyHostToDevice ? "nrt_tensor_write" : "nrt_tensor_read")
+                   << " failed with status " << status << " (offset=" << offset
+                   << ", count=" << count << ")";
     }
     return status;
 }
@@ -307,13 +307,13 @@ neuronMemset(void *addr, int val, size_t count) {
     const std::lock_guard<std::mutex> lock{allocation_tracker_mutex};
     auto [tensor, offset, alloc_size] = findTensorForVA(addr);
     if (tensor == nullptr) {
-        std::cerr << "neuronMemset: no allocation found for VA " << addr << " (count=" << count
-                  << ")" << std::endl;
+        NIXL_ERROR << "neuronMemset: no allocation found for VA " << addr << " (count=" << count
+                   << ")";
         return -1;
     }
     if (count > alloc_size - offset) {
-        std::cerr << "neuronMemset: access out of bounds (offset=" << offset << ", count=" << count
-                  << ", alloc_size=" << alloc_size << ")" << std::endl;
+        NIXL_ERROR << "neuronMemset: access out of bounds (offset=" << offset << ", count=" << count
+                   << ", alloc_size=" << alloc_size << ")";
         return -1;
     }
 

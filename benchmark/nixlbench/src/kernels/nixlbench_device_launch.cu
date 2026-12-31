@@ -16,7 +16,7 @@
 #include <gpu/nixl_device.cuh>
 
 #include <cstdio>
-#include <iostream>
+#include <utils/common/nixl_log.h>
 
 namespace {
 
@@ -223,8 +223,7 @@ nixlbenchLoadDeviceKernels() {
         cuda_err = cudaGetSymbolAddress(&read_status, nixlbenchDeviceReadStatus);
     }
     if (cuda_err != cudaSuccess) {
-        std::cerr << "nixlbench: nixlbenchLoadDeviceKernels: " << cudaGetErrorString(cuda_err)
-                  << '\n';
+        NIXL_ERROR << "nixlbench: nixlbenchLoadDeviceKernels: " << cudaGetErrorString(cuda_err);
         return NIXL_ERR_BACKEND;
     }
     return NIXL_SUCCESS;
@@ -233,31 +232,31 @@ nixlbenchLoadDeviceKernels() {
 nixl_status_t
 nixlbenchLaunchDevicePut(const nixlbenchDeviceXferParams &params, unsigned block_threads) {
     if (params.localMvh == nullptr || params.remoteMvh == nullptr) {
-        std::cerr << "nixlbench: nixlbenchLaunchDevicePut: valid local and remote memory views "
-                     "are required\n";
+        NIXL_ERROR << "nixlbench: nixlbenchLaunchDevicePut: valid local and remote memory views "
+                      "are required";
         return NIXL_ERR_INVALID_PARAM;
     }
 
     if (params.postDurationNs == nullptr || params.xferDurationNs == nullptr) {
-        std::cerr << "nixlbench: nixlbenchLaunchDevicePut: duration output buffers are required "
-                     "(postDurationNs and xferDurationNs must hold numIterations * num_groups "
-                     "entries)\n";
+        NIXL_ERROR << "nixlbench: nixlbenchLaunchDevicePut: duration output buffers are required "
+                      "(postDurationNs and xferDurationNs must hold numIterations * num_groups "
+                      "entries)";
         return NIXL_ERR_INVALID_PARAM;
     }
     if (params.channelNum == 0) {
-        std::cerr << "nixlbench: nixlbenchLaunchDevicePut: channelNum must be greater than zero\n";
+        NIXL_ERROR << "nixlbench: nixlbenchLaunchDevicePut: channelNum must be greater than zero";
         return NIXL_ERR_INVALID_PARAM;
     }
 
     if (block_threads == 0 || block_threads > 1024u) {
-        std::cerr << "nixlbench: nixlbenchLaunchDevicePut: invalid block_threads=" << block_threads
-                  << " (must be 1..1024)\n";
+        NIXL_ERROR << "nixlbench: nixlbenchLaunchDevicePut: invalid block_threads=" << block_threads
+                   << " (must be 1..1024)";
         return NIXL_ERR_INVALID_PARAM;
     }
     if (block_threads > kWarpSize && block_threads % kWarpSize != 0) {
-        std::cerr << "nixlbench: nixlbenchLaunchDevicePut: block_threads (" << block_threads
-                  << ") must be a multiple of " << kWarpSize
-                  << " (WARP-level nixlPut requires full warps)\n";
+        NIXL_ERROR << "nixlbench: nixlbenchLaunchDevicePut: block_threads (" << block_threads
+                   << ") must be a multiple of " << kWarpSize
+                   << " (WARP-level nixlPut requires full warps)";
         return NIXL_ERR_INVALID_PARAM;
     }
 
@@ -265,7 +264,7 @@ nixlbenchLaunchDevicePut(const nixlbenchDeviceXferParams &params, unsigned block
     if (params.read &&
         cudaMemcpyToSymbol(nixlbenchDeviceReadStatus, &no_failure, sizeof(no_failure)) !=
             cudaSuccess) {
-        std::cerr << "nixlbench: nixlbenchLaunchDevicePut: cannot reset the read status\n";
+        NIXL_ERROR << "nixlbench: nixlbenchLaunchDevicePut: cannot reset the read status";
         return NIXL_ERR_BACKEND;
     }
 
@@ -277,8 +276,8 @@ nixlbenchLaunchDevicePut(const nixlbenchDeviceXferParams &params, unsigned block
 
     cudaError_t cuda_err = cudaGetLastError();
     if (cuda_err != cudaSuccess) {
-        std::cerr << "nixlbench: nixlbenchLaunchDevicePut: cudaGetLastError after launch: "
-                  << cudaGetErrorString(cuda_err) << '\n';
+        NIXL_ERROR << "nixlbench: nixlbenchLaunchDevicePut: cudaGetLastError after launch: "
+                   << cudaGetErrorString(cuda_err);
         return NIXL_ERR_BACKEND;
     }
 
@@ -286,8 +285,8 @@ nixlbenchLaunchDevicePut(const nixlbenchDeviceXferParams &params, unsigned block
     // device, so a device-wide synchronization would not return.
     cuda_err = cudaStreamSynchronize(nullptr);
     if (cuda_err != cudaSuccess) {
-        std::cerr << "nixlbench: nixlbenchLaunchDevicePut: synchronize failed: "
-                  << cudaGetErrorString(cuda_err) << '\n';
+        NIXL_ERROR << "nixlbench: nixlbenchLaunchDevicePut: synchronize failed: "
+                   << cudaGetErrorString(cuda_err);
         return NIXL_ERR_BACKEND;
     }
 
@@ -295,7 +294,7 @@ nixlbenchLaunchDevicePut(const nixlbenchDeviceXferParams &params, unsigned block
         int read_status = NIXL_SUCCESS;
         if (cudaMemcpyFromSymbol(&read_status, nixlbenchDeviceReadStatus, sizeof(read_status)) !=
             cudaSuccess) {
-            std::cerr << "nixlbench: nixlbenchLaunchDevicePut: cannot read the read status\n";
+            NIXL_ERROR << "nixlbench: nixlbenchLaunchDevicePut: cannot read the read status";
             return NIXL_ERR_BACKEND;
         }
         return static_cast<nixl_status_t>(read_status);
