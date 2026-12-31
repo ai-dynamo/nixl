@@ -68,6 +68,7 @@ def make_buffer(
         num_topk=args.num_topk,
         num_experts_per_rank=args.num_experts // max_ranks,
         num_launch_sms=args.num_sms,
+        num_channels=args.num_channels,
         use_fp8_dispatch=args.dtype != "bf16",
         deterministic=True,
         allow_multiple_reduction=bool(args.allow_multiple_reduction),
@@ -735,7 +736,16 @@ def run_eager(
                 y[slots[valid].long()] = case.pre_combine_data(meta[chunk, 0])[valid]
         else:
             y = case.combine_input(meta[:, 0], recv_idx, num_recv)
-        combined, _ = launch(buffer, "combine", mode, x=y, handle=handle, bias=bias)
+        out = (
+            y.new_empty((topk_idx.shape[0], case.hidden), dtype=torch.bfloat16)
+            if case.args.with_out
+            else None
+        )
+        combined, _ = launch(
+            buffer, "combine", mode, x=y, handle=handle, bias=bias, out=out
+        )
+        if out is not None:
+            assert combined.data_ptr() == out.data_ptr()
         del y
         ref = case.combine_reference(phase, topk_idx, bias, expanded=expanded)
         assert torch.equal(
@@ -980,6 +990,11 @@ class PairCase:
             generator=g,
         )
         self.combine_bytes_per_token = case.hidden * self.y.element_size()
+        self.out = (
+            self.y.new_empty((n, case.hidden), dtype=torch.bfloat16)
+            if args.with_out
+            else None
+        )
 
     def pair(self, dispatch_end=None, combine_start=None):
         _, _, _, handle, _ = self.case.buffer.dispatch(**self.dispatch_args)
@@ -989,7 +1004,7 @@ class PairCase:
         x = self.y[: self.num_recv]
         if combine_start is not None:
             combine_start.record()
-        self.case.buffer.combine(x=x, handle=handle)
+        self.case.buffer.combine(x=x, handle=handle, out=self.out)
 
 
 def capture(forward, barrier=dist.barrier, do_capture=True):
@@ -1039,6 +1054,14 @@ class GraphCase:
             self.CAPTURE_ROUTING_PHASE, me, full_phase
         )
         self.x = case.payload(case.payload_indices(me))
+        self.out = (
+            self.topk_idx.new_empty(
+                (self.topk_idx.shape[0], case.hidden),
+                dtype=torch.bfloat16,
+            )
+            if getattr(case.args, "with_out", False)
+            else None
+        )
         # Fixed local slots and a guard word: replay must neither resize statistics nor write past them.
         self.stats_storage = torch.full(
             (case.buffer.num_experts_per_rank + 1,),
@@ -1082,7 +1105,7 @@ class GraphCase:
         )
         # Without a CPU sync the count is only on the GPU: the combine input covers the worst-case-sized output
         y = case.combine_input(handle.recv_src_metadata[:, 0], recv_topk_idx)
-        combined_x, _ = case.buffer.combine(x=y, handle=handle)
+        combined_x, _ = case.buffer.combine(x=y, handle=handle, out=self.out)
         return combined_x, handle, recv_x, recv_topk_idx, recv_topk_weights
 
     def capture(self, accompany: bool = False):
@@ -1097,6 +1120,8 @@ class GraphCase:
                 self.recv_topk_idx,
                 self.recv_topk_weights,
             ) = outputs
+            if self.out is not None:
+                assert self.outputs.data_ptr() == self.out.data_ptr()
 
     def _replay_routing(self, src, phase, routing_phase_idx):
         if routing_phase_idx is None:
@@ -1174,6 +1199,7 @@ class GraphCase:
         del self.outputs, self.recv_x, self.graph, self.stats, self.stats_storage
         self.outputs = self.recv_x = self.graph = self.stats = self.stats_storage = None
         torch.cuda.synchronize()
+        self.out = None
         self.handle = None
 
 
@@ -1187,6 +1213,30 @@ def expected_mode(
     mapping = mapping or {r: r for r in phase}
     one_domain = len({mapping[r] // max_num_scaleup_ranks for r in phase}) == 1
     return "direct" if one_domain else "hybrid"
+
+
+def check_consecutive_dispatches_and_combines(case: Case, phase: List[int]) -> None:
+    buffer = case.buffer
+    # Keep both batches live without reusing the zero-copy slot.
+    n = min(case.num_max_tokens_per_rank, 1024)
+    # Round-robin from the next domain so even one token per rank exercises RDMA.
+    ranks = sorted(phase, key=rank_mapping(buffer).__getitem__)
+    _, scaleup_mask = buffer._get_topology_masks()
+    start = ranks.index(buffer.world_rank) + scaleup_mask.bit_count()
+    dst = torch.tensor(ranks)[(start + torch.arange(n)) % len(ranks)]
+    topk_idx = torch.full((n, case.num_topk), -1, dtype=runtime_ep.topk_idx_t)
+    topk_idx[:, 0] = dst * buffer.num_experts_per_rank
+
+    batches = []
+    for value in (1, 2):
+        x = torch.full((n, case.hidden), value, dtype=torch.bfloat16)
+        recv, _, _, handle, _ = buffer.dispatch(x, topk_idx, num_max_tokens_per_rank=n)
+        assert torch.equal(recv, x), f"Consecutive dispatch {value} returned wrong data"
+        batches.append((x, recv, handle))
+
+    for i, (x, recv, handle) in enumerate(batches, 1):
+        combined, _ = buffer.combine(recv, handle)
+        assert torch.equal(combined, x), f"Consecutive combine {i} returned wrong data"
 
 
 def run_api_cases(case: Case, phase_idx: int, phase: List[int], phase_tag: str) -> None:
@@ -1224,6 +1274,8 @@ def run_api_cases(case: Case, phase_idx: int, phase: List[int], phase_tag: str) 
     )
 
     buffer.deterministic = False
+    if case.dtype == "bf16" and buffer._get_mode() == "hybrid":
+        check_consecutive_dispatches_and_combines(case, phase)
     run_eager(
         small,
         phase_idx,
@@ -1311,21 +1363,21 @@ def phase_barrier(store, phase_idx, ranks, world_rank, timeout):
     return barrier
 
 
-def worker_location(local_rank):
+def worker_location():
     return dict(
         host_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-        gpu_uuid=str(torch.cuda.get_device_properties(local_rank).uuid),
+        gpu_uuid=str(torch.cuda.get_device_properties(0).uuid),
         pid=os.getpid(),
     )
 
 
 @torch.inference_mode()
-def run_worker(local_rank, world_rank, start_phase, plan, max_so, max_su, args):
-    init_test_environment(local_rank, world_rank, args.seed)
+def run_worker(world_rank, start_phase, plan, max_so, max_su, args):
+    init_test_environment(0, world_rank, args.seed)
     timeout = timedelta(seconds=args.store_timeout_secs)
     store = process_store(args)
     if args.max_scaleout_ranks:
-        location = worker_location(local_rank)
+        location = worker_location()
     buffer = make_buffer(args, world_rank, store, max_so, max_su)
     case = Case(buffer, args)
     graph = None
@@ -1417,6 +1469,9 @@ def add_common_arguments(parser: argparse.ArgumentParser) -> None:
         default=24,
         help="fixed dispatch/combine block count for every buffer in the plan",
     )
+    parser.add_argument(
+        "--num-channels", type=int, default=64, help="GPU RDMA channels per peer"
+    )
     parser.add_argument("--num-gpu-timeout-secs", type=int, default=100)
     parser.add_argument(
         "--store-timeout-secs",
@@ -1501,6 +1556,11 @@ def make_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="tokens per active rank in the timed phases (default: --num-tokens)",
+    )
+    parser.add_argument(
+        "--with-out",
+        action="store_true",
+        help="Write combine results directly into a caller-provided output tensor",
     )
     parser.add_argument(
         "--dtype",

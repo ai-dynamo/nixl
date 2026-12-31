@@ -128,6 +128,36 @@ struct DxsOpParams {
     }
 };
 
+// Lifecycle state of a NIXL transfer handle.
+enum class XferState {
+    kNotPosted,
+    kInProgress,
+    kCompleted,
+};
+
+// Result reported for a transfer handle.
+struct XferStatus {
+    // Current lifecycle state.
+    XferState state{XferState::kNotPosted};
+    // Result of the last transfer; std::nullopt until state == kCompleted.
+    std::optional<absl::Status> status{std::nullopt};
+
+    static XferStatus
+    NotPosted() {
+        return {XferState::kNotPosted, std::nullopt};
+    }
+
+    static XferStatus
+    InProgress() {
+        return {XferState::kInProgress, std::nullopt};
+    }
+
+    static XferStatus
+    Completed(absl::Status s) {
+        return {XferState::kCompleted, std::move(s)};
+    }
+};
+
 // This struct holds the send/recv DXS connections for the host<->host connection abstraction
 struct EndpointConnection {
     DxsEndpoint &endpoint_;
@@ -153,9 +183,14 @@ public:
     nixlTcpxoDxsOp &
     operator=(nixlTcpxoDxsOp &&) = default;
 
-    // CheckXfer Per Op
-    nixl_status_t
+    // CheckXfer Per Op.
+    // Returns std::nullopt if the op is in progress or deferred waiting to be issued
+    // (dxs_op_ == nullptr), absl::OkStatus() on success, or a non-OK absl::Status on failure.
+    std::optional<absl::Status>
     checkXfer(absl::Duration slowness_threshold, absl::Duration timeout_threshold);
+
+    void
+    Reset();
 
     inline void
     MarkStarted() {
@@ -165,11 +200,11 @@ public:
     }
 
     inline void
-    MarkCompleted(nixl_status_t completion_status) {
-        completion_status_ = completion_status;
+    MarkCompleted(absl::Status completion_status) {
+        completion_status_ = std::move(completion_status);
         end_time_ = absl::Now();
         NIXL_DEBUG << "OP completed: " << params_ << ". Start time: " << start_time_
-                   << ". End time: " << end_time_ << ". Status: " << completion_status;
+                   << ". End time: " << end_time_ << ". Status: " << *completion_status_;
         current_slowness_threshold_ = absl::ZeroDuration();
     }
 
@@ -216,7 +251,7 @@ public:
 private:
     nixl_xfer_op_t op_type_;
     std::unique_ptr<dxs::OpInterface> dxs_op_{nullptr};
-    std::optional<nixl_status_t> completion_status_{std::nullopt};
+    std::optional<absl::Status> completion_status_{std::nullopt};
     absl::Time start_time_{absl::InfiniteFuture()};
     absl::Time end_time_{absl::InfiniteFuture()};
     uint32_t flow_idx_;
@@ -234,7 +269,7 @@ public:
     // Xfer APIs
     absl::Status
     postXfer();
-    nixl_status_t
+    XferStatus
     checkXfer();
 
     inline void
@@ -247,15 +282,12 @@ public:
         completed_requests_++;
     }
 
-    inline void
-    MarkXferActive() {
-        post_active_ = true;
-    }
+    void
+    MarkXferActive();
 
     virtual void
-    MarkXferInactive(nixl_status_t last_post_result) {
-        last_post_result_ = last_post_result;
-        post_active_ = false;
+    MarkXferInactive(absl::Status last_post_result) {
+        xfer_status_ = XferStatus::Completed(std::move(last_post_result));
     }
 
     inline void
@@ -271,7 +303,7 @@ public:
 
     inline bool
     post_active() const {
-        return post_active_;
+        return xfer_status_.state == XferState::kInProgress;
     }
 
     inline HostConnection &
@@ -319,8 +351,7 @@ protected:
     // The number of times each individual op was completed
     std::atomic<size_t> submitted_requests_;
 
-    bool post_active_{false};
-    nixl_status_t last_post_result_{NIXL_ERR_NOT_POSTED};
+    XferStatus xfer_status_{XferStatus::NotPosted()};
 
     // The Host Connection associated with this request handle.
     HostConnection &connection_;
@@ -341,8 +372,8 @@ public:
     ~nixlTcpxoInitiatorReqH() override = default;
 
     inline void
-    MarkXferInactive(nixl_status_t last_post_result) override {
-        nixlTcpxoBackendReqH::MarkXferInactive(last_post_result);
+    MarkXferInactive(absl::Status last_post_result) override {
+        nixlTcpxoBackendReqH::MarkXferInactive(std::move(last_post_result));
         xfer_msg_sent_ = false;
     }
 
@@ -370,7 +401,7 @@ public:
     ~nixlTcpxoTargetReqH() override = default;
 
     void
-    MarkXferInactive(nixl_status_t last_post_result) override;
+    MarkXferInactive(absl::Status last_post_result) override;
 };
 
 using HostConnectionTaskCallback = absl::AnyInvocable<void()>;
@@ -420,7 +451,7 @@ public:
              std::optional<std::string> notification = std::nullopt);
     absl::Status
     PostXfer(nixlTcpxoInitiatorReqH &handle);
-    nixl_status_t
+    absl::StatusOr<XferStatus>
     CheckXfer(nixlTcpxoInitiatorReqH &handle);
     nixl_status_t
     ReleaseReqH(nixlTcpxoInitiatorReqH &handle);
@@ -537,6 +568,10 @@ private:
     struct DxsConnectionState {
         std::vector<DxsConnectionStatePerEndpointPair> endpoints_to_connect;
     };
+
+    absl::Status
+    PostXferUnlocked(nixlTcpxoInitiatorReqH &handle)
+        ABSL_EXCLUSIVE_LOCKS_REQUIRED(request_map_mutex_);
 
     absl::StatusOr<EndpointConnection *>
     GetEndpointConnectionFromConnectionMap(EndpointPair endpoint_pair);

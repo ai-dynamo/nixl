@@ -11,7 +11,7 @@ import sys
 import numpy as np
 import torch
 
-from nixl._api import nixl_agent, nixl_agent_config
+from nixl import nixl_agent, nixl_agent_config, nixl_completion_monitor
 from nixl.logging import get_logger
 
 logger = get_logger(__name__)
@@ -30,6 +30,24 @@ def parse_args():
         help="Local IP in target, peer IP (target's) in initiator",
     )
     return parser.parse_args()
+
+
+def wait_for_transfers(agent, handles, monitor):
+    if monitor is not None:
+        for handle, state in monitor.wait_all():
+            if state != "DONE":
+                raise RuntimeError(f"Transfer failed for {handle}")
+        return
+
+    # Poll when the backend does not support completion monitors.
+    pending = list(handles)
+    while pending:
+        for handle in pending.copy():
+            state = agent.check_xfer_state(handle)
+            if state == "DONE":
+                pending.remove(handle)
+            elif state == "ERR":
+                raise RuntimeError(f"Transfer failed for {handle}")
 
 
 if __name__ == "__main__":
@@ -187,7 +205,6 @@ if __name__ == "__main__":
         #    As an example, make 4 transfers of 3 tensors each, spaced 4 apart, using reversed ordering for remote blocks.
         handles = []
         read_handles = []
-        read_handles_2 = []
         try:
             # Build local transfer descriptors by unraveling the first dimension into a list of tensors
             initiator_tensors = [tensor[i, :] for i in range(tensor.shape[0])]
@@ -206,7 +223,6 @@ if __name__ == "__main__":
                         "READ", local_side, idxs, remote_side, idxs[::-1], notif
                     )
                 )
-            read_handles_2 = list(read_handles)
             handles.extend(read_handles)
         except Exception as e:
             logger.exception("Creating READ handles failed: %s", e)
@@ -279,57 +295,24 @@ if __name__ == "__main__":
             logger.exception("Preparing WRITE handles failed: %s", e)
             sys.exit(1)
 
-        # Do the transfers, first parallel READs, then parallel WRITEs, then repost the READs with new notifications.
         try:
-            # Post all READs in parallel and wait (no ordering guarantees across them).
-            for h in read_handles:
-                st = agent.transfer(h)
-                if st == "ERR":
-                    logger.error("Posting READ failed.")
-                    sys.exit(1)
-            while read_handles:
-                # iterate over a snapshot to safely remove completed handles
-                for h in list(read_handles):
-                    st = agent.check_xfer_state(h)
-                    if st == "ERR":
-                        logger.error("A READ transfer got to Error state.")
-                        sys.exit(1)
-                    if st == "DONE":
-                        read_handles.remove(h)
+            monitor = None
+            if "COMPLETION" in agent.get_backend_capabilities(args.backend):
+                monitor = nixl_completion_monitor(agent)
 
-            # Applications can enforce ordering by waiting for some transfers to finish before starting others.
-            # Now post both WRITEs in parallel (without ordering guarantees) and wait.
-            for h in write_handles:
-                st = agent.transfer(h)
-                if st == "ERR":
-                    logger.error("Posting WRITE failed.")
-                    sys.exit(1)
-            while write_handles:
-                for h in list(write_handles):
-                    st = agent.check_xfer_state(h)
-                    if st == "ERR":
-                        logger.error("A WRITE transfer errored.")
-                        sys.exit(1)
-                    if st == "DONE":
-                        write_handles.remove(h)
+            # The WRITEs depend on the READs. Transfers within each batch run in parallel.
+            for batch in (read_handles, write_handles):
+                for handle in batch:
+                    if agent.transfer(handle, monitor=monitor) == "ERR":
+                        raise RuntimeError(f"Failed to post {handle}")
+                wait_for_transfers(agent, batch, monitor)
 
-            # Repost all READs with new notifications (no re-preparation needed). Any transfer handle can be reposted after the transfer is complete.
-            # Example use case is when some data is getting updated, e.g., model parameters, and we want to read the updated data from the same locations to the same locations.
-            for start in range(4):
-                # read_handle_2 is a list, so the same order is maintained
-                notif2 = f"Read idx {start},{start + 4},{start + 8} again".encode()
-                st = agent.transfer(read_handles_2[start], notif2)
-                if st == "ERR":
-                    logger.error("Reposting READ failed.")
-                    sys.exit(1)
-            while read_handles_2:
-                for h in list(read_handles_2):
-                    st = agent.check_xfer_state(h)
-                    if st == "ERR":
-                        logger.error("A reposted READ transfer errored.")
-                        sys.exit(1)
-                    if st == "DONE":
-                        read_handles_2.remove(h)
+            # Repost the READs with new notifications using the same handles.
+            for start, handle in enumerate(read_handles):
+                notif = f"Read idx {start},{start + 4},{start + 8} again".encode()
+                if agent.transfer(handle, notif, monitor=monitor) == "ERR":
+                    raise RuntimeError(f"Failed to repost {handle}")
+            wait_for_transfers(agent, read_handles, monitor)
         except Exception as e:
             logger.exception("Some READs or WRITEs failed: %s", e)
             sys.exit(1)

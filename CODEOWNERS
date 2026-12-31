@@ -81,3 +81,6 @@ CODEOWNERS @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/nixl-maintainers
 
 # NIXL Operations
 /runtime/ops/ @etoledano @arel64 @alex-mikheev @shai-malin @ai-dynamo/nixl-maintainers
+
+# NIXL SSD Pooling
+/runtime/ssd_pooling/ @lluki @vvenkates27 @ofer @ai-dynamo/nixl-maintainers

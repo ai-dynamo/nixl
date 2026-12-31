@@ -157,12 +157,12 @@ public:
     }
 
     void
-    pushContext(const nixl::trace::TraceIdentity &identity) override {
+    pushContext(const nixl::trace::TraceIdentity &identity) noexcept override {
         contextStack().push_back({identity.context, *identity.requestId});
     }
 
     void
-    popContext() override {
+    popContext() noexcept override {
         if (!contextStack().empty()) {
             contextStack().pop_back();
         }

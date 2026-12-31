@@ -33,6 +33,18 @@ To build from source, follow the main build instructions in the README.md, then 
 pip install .
 ```
 
+## Waiting for transfers
+
+Use `nixl_completion_monitor` with a backend that supports `COMPLETION`, such as
+UCX with the progress thread enabled. Post, wait and release on the same thread.
+
+`wait_any()` returns all ready handles as soon as one completes. `wait_all()` waits
+for all handles. Both detach the handles they return, even on timeout. When
+`monitor.fd()` becomes readable, call `monitor.wait_any(timeout_ms=0)` to collect results.
+
+See [expanded_two_peers.py](../examples/python/expanded_two_peers.py) for an example
+that uses one monitor for several batches of transfers.
+
 ## Waiting for notifications
 
 On Linux, notification monitors expose a pollable file descriptor. You can
@@ -118,8 +130,11 @@ parameters:
 - `NOTIF`: notifications.
 - `TRACE_CONTEXT`: carrying a request's trace context to the peer.
 - `XFER_CANCEL`: canceling an in-flight transfer with `cancel_xfer_handle()`.
+- `TRANSFORM` changes the data representation. Select the backend explicitly with `backends`.
 - `NOTIF_CALLBACK`: delivering received notifications to notification monitors.
-- `COMPLETION`: reporting transfer completions, required to post with a completion monitor.
+- `COMPLETION`: [waiting for transfers](#waiting-for-transfers) with a completion monitor.
+- `PREP_RAW_DESCS`: zero-copy `make_prepped_xfer()`. The backend builds the request directly
+  from the selected indices, and no intermediate descriptor lists are created.
 
 ```python
 agent.create_backend("POSIX")

@@ -51,15 +51,10 @@ def complete(
     level: cutlass.Constexpr,
     block_status,
 ):
-    """Wait for the request on the GPU, pushing deferred work if still pending."""
+    """Wait for completion on the GPU, flushing deferred work with request."""
     if cutlass.const_expr(flags & device.DEFER):
-        # UCX also returns IN_PROGRESS for transfers already completed by CUDA IPC.
         if status == device.IN_PROGRESS:
-            status = poll(request, block_status, level)
-        if status == device.IN_PROGRESS:
-            flushed = device.flush(remote, channel=channel, level=level)
-            if flushed != device.SUCCESS:
-                status = flushed
+            status = device.flush(remote, request, channel=channel, level=level)
     while status == device.IN_PROGRESS:
         status = poll(request, block_status, level)
     return status
@@ -85,6 +80,7 @@ def compute_and_put(
     cute.arch.sync_threads()  # All producers finish before the cooperative PUT.
     # One cooperative operation: every participant uses the leader's request.
     request = requests.iterator.toint()
+    op_request = 0 if cutlass.const_expr(flags & device.DEFER) else request
     block_status = None
     if cutlass.const_expr(level == device.BLOCK):
         block_status = cute.make_tensor(cute.arch.alloc_smem(cutlass.Int32, 1), (1,))
@@ -93,7 +89,7 @@ def compute_and_put(
         local,
         remote,
         count * 4,
-        request,
+        op_request,
         local_index=1,
         remote_index=1,
         local_offset=4,
@@ -111,7 +107,7 @@ def compute_and_put(
         result = device.atomic_add(
             7,
             remote,
-            request,
+            op_request,
             index=0,
             offset=8,
             channel=channel,

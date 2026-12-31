@@ -59,13 +59,13 @@ cute_nixl_put(uint64_t local,
     auto *status = reinterpret_cast<nixlGpuXferStatusH *>(request);
     switch (level) {
     case 0:
-        return nixlPut<nixl_gpu_level_t::THREAD, nixl_device_exec_mode_t::DYNAMIC>(
+        return nixlPut<nixl_gpu_level_t::THREAD, nixl::gpu::exec_mode_t::DYNAMIC>(
             src, dst, size, channel, flags, status);
     case 1:
-        return nixlPut<nixl_gpu_level_t::WARP, nixl_device_exec_mode_t::DYNAMIC>(
+        return nixlPut<nixl_gpu_level_t::WARP, nixl::gpu::exec_mode_t::DYNAMIC>(
             src, dst, size, channel, flags, status);
     case 2:
-        return nixlPut<nixl_gpu_level_t::BLOCK, nixl_device_exec_mode_t::DYNAMIC>(
+        return nixlPut<nixl_gpu_level_t::BLOCK, nixl::gpu::exec_mode_t::DYNAMIC>(
             src, dst, size, channel, flags, status);
     default:
         return NIXL_ERR_INVALID_PARAM;
@@ -85,13 +85,13 @@ cute_nixl_atomic_add(uint64_t value,
     auto *status = reinterpret_cast<nixlGpuXferStatusH *>(request);
     switch (level) {
     case 0:
-        return nixlAtomicAdd<nixl_gpu_level_t::THREAD, nixl_device_exec_mode_t::DYNAMIC>(
+        return nixlAtomicAdd<nixl_gpu_level_t::THREAD, nixl::gpu::exec_mode_t::DYNAMIC>(
             value, counter, channel, flags, status);
     case 1:
-        return nixlAtomicAdd<nixl_gpu_level_t::WARP, nixl_device_exec_mode_t::DYNAMIC>(
+        return nixlAtomicAdd<nixl_gpu_level_t::WARP, nixl::gpu::exec_mode_t::DYNAMIC>(
             value, counter, channel, flags, status);
     case 2:
-        return nixlAtomicAdd<nixl_gpu_level_t::BLOCK, nixl_device_exec_mode_t::DYNAMIC>(
+        return nixlAtomicAdd<nixl_gpu_level_t::BLOCK, nixl::gpu::exec_mode_t::DYNAMIC>(
             value, counter, channel, flags, status);
     default:
         return NIXL_ERR_INVALID_PARAM;
@@ -99,16 +99,20 @@ cute_nixl_atomic_add(uint64_t value,
 }
 
 extern "C" __device__ __attribute__((always_inline)) int
-cute_nixl_flush(uint64_t remote, unsigned channel, int level) {
+cute_nixl_flush(uint64_t remote, unsigned channel, uint64_t request, int level) {
+    if (request == 0) {
+        return NIXL_ERR_INVALID_PARAM;
+    }
     using namespace nixl::gpu;
     auto view = reinterpret_cast<nixlMemViewH>(remote);
+    auto &status = *reinterpret_cast<xferStatusH *>(request);
     switch (level) {
     case 0:
-        return flush<level_t::THREAD, exec_mode_t::DYNAMIC>(view, channel);
+        return flush<level_t::THREAD, exec_mode_t::DYNAMIC>(view, channel, status);
     case 1:
-        return flush<level_t::WARP, exec_mode_t::DYNAMIC>(view, channel);
+        return flush<level_t::WARP, exec_mode_t::DYNAMIC>(view, channel, status);
     case 2:
-        return flush<level_t::BLOCK, exec_mode_t::DYNAMIC>(view, channel);
+        return flush<level_t::BLOCK, exec_mode_t::DYNAMIC>(view, channel, status);
     default:
         return NIXL_ERR_INVALID_PARAM;
     }
@@ -122,13 +126,13 @@ cute_nixl_get_xfer_status(uint64_t request, int level) {
     auto &status = *reinterpret_cast<nixlGpuXferStatusH *>(request);
     switch (level) {
     case 0:
-        return nixlGpuGetXferStatus<nixl_gpu_level_t::THREAD, nixl_device_exec_mode_t::DYNAMIC>(
+        return nixlGpuGetXferStatus<nixl_gpu_level_t::THREAD, nixl::gpu::exec_mode_t::DYNAMIC>(
             status);
     case 1:
-        return nixlGpuGetXferStatus<nixl_gpu_level_t::WARP, nixl_device_exec_mode_t::DYNAMIC>(
+        return nixlGpuGetXferStatus<nixl_gpu_level_t::WARP, nixl::gpu::exec_mode_t::DYNAMIC>(
             status);
     case 2:
-        return nixlGpuGetXferStatus<nixl_gpu_level_t::BLOCK, nixl_device_exec_mode_t::DYNAMIC>(
+        return nixlGpuGetXferStatus<nixl_gpu_level_t::BLOCK, nixl::gpu::exec_mode_t::DYNAMIC>(
             status);
     default:
         return NIXL_ERR_INVALID_PARAM;

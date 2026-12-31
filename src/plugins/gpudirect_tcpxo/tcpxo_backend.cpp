@@ -101,6 +101,23 @@ namespace {
             current_op.remote_mr.addr + current_op.remote_mr.len == next_op.remote_mr.addr;
     }
 
+    nixl_status_t
+    XferStatusToNixlStatus(const XferStatus &xfer_status) {
+        switch (xfer_status.state) {
+        case XferState::kNotPosted:
+            return NIXL_ERR_NOT_POSTED;
+        case XferState::kInProgress:
+            return NIXL_IN_PROG;
+        case XferState::kCompleted:
+            if (xfer_status.status.has_value()) {
+                RETURN_IF_ERROR_NIXL(*xfer_status.status);
+                return NIXL_SUCCESS;
+            }
+            break;
+        }
+        return NIXL_ERR_BACKEND;
+    }
+
 } // namespace
 
 // nixlTcpxoEngine
@@ -115,7 +132,8 @@ nixlTcpxoEngine::nixlTcpxoEngine(const nixlBackendInitParams *init_params)
       control_channel_(params_.fastrak_ctrl_dev.value,
                        absl::Seconds(params_.fastrak_heartbeat_send_period_sec.value),
                        absl::Seconds(params_.fastrak_heartbeat_timeout_sec.value),
-                       absl::bind_front(&nixlTcpxoEngine::HandlePeerEvent, this)) {
+                       absl::bind_front(&nixlTcpxoEngine::HandlePeerEvent, this),
+                       params_.fastrak_track_send_status.value) {
     NIXL_DEBUG << "Initializing GPUDirect TCPXO Backend";
 
     // Explicitly initialize CUDA before anything else
@@ -575,7 +593,8 @@ nixlTcpxoEngine::checkXfer(nixlBackendReqH *handle) const {
     ASSIGN_OR_RETURN_NIXL(HostConnection * connection,
                           LookupHostConnectionUnlocked(connection_cache.remote_name()));
 
-    return connection->CheckXfer(*request_handle);
+    ASSIGN_OR_RETURN_NIXL(XferStatus xfer_status, connection->CheckXfer(*request_handle));
+    return XferStatusToNixlStatus(xfer_status);
 }
 
 nixl_status_t
@@ -1135,6 +1154,7 @@ nixlTcpxoEngine::InitializeParams() {
 
     LoadIntegerParam(params.fastrak_num_gpus_per_node);
     LoadIntegerParam(params.fastrak_min_progress_thread_delay_us);
+    LoadBoolParam(params.fastrak_track_send_status);
 
     return params;
 }

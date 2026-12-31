@@ -233,6 +233,8 @@ public:
      * @param remote_selected_endpoints Selected remote endpoints, where remote keys are registered
      * @param dest_addrs Destination addresses for each rail
      * @param xfer_id Transfer ID for tracking
+     * @param remote_cq_data WRITE only: post with FI_REMOTE_CQ_DATA and xfer_id as immediate data,
+     *        so the target counts the write towards the transfer's notification
      * @param completion_callback Callback for completion notification
      * @param submitted_count_out Number of requests successfully submitted
      * @param desc_idx Index of current descriptor within the transfer
@@ -261,6 +263,7 @@ public:
                              const std::vector<size_t> &remote_selected_endpoints,
                              const std::unordered_map<size_t, std::vector<fi_addr_t>> &dest_addrs,
                              uint16_t xfer_id,
+                             bool remote_cq_data,
                              std::function<void(nixl_status_t)> completion_callback,
                              size_t &submitted_count_out,
                              int desc_idx,
@@ -282,7 +285,7 @@ public:
 
     void
     deferTransferRequest(nixlLibfabricReq::OpType op_type,
-                         uint16_t xfer_id,
+                         uint64_t imm_data,
                          uint64_t fi_flags,
                          fi_addr_t dest_addr,
                          int device_id,
@@ -448,6 +451,22 @@ private:
      * by virtual address. init() sets the mode from the dmabuf_mapping parameter. */
     enum class DmabufMappingMode { Auto, ForcePcie, ForceDefault, Off };
     DmabufMappingMode dmabuf_mapping_mode_ = DmabufMappingMode::Auto;
+    // Whether the loaded libfabric's EFA provider bounds GDRCopy copies out of device memory by
+    // message size (libfabric 2.8 and later)
+    bool efa_bounds_gdrcopy_from_hmem_ = false;
+    // Per rail: whether a CUDA registration registers by virtual address instead of exporting
+    // a dmabuf (cudaAutoRegistersByVirtualAddress). Its inputs are fixed once init() has set
+    // the mapping mode, so init() computes it once instead of every registration doing so.
+    std::vector<bool> auto_registers_cuda_by_va_;
+
+    void
+    updateAutoRegistersCudaByVa();
+
+    // Before init() has computed the flags, a rail keeps the dmabuf choice the topology makes
+    [[nodiscard]] bool
+    autoRegistersCudaByVa(size_t rail_idx) const {
+        return rail_idx < auto_registers_cuda_by_va_.size() && auto_registers_cuda_by_va_[rail_idx];
+    }
 
     // System runtime type (determined once at initialization)
     fi_hmem_iface runtime_;

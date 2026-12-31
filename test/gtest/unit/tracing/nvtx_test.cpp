@@ -281,3 +281,23 @@ TEST(NvtxSpan, TracerSpansAndEventsAllocateNothing) {
     record();
     EXPECT_EQ(allocations.count(), 0u);
 }
+
+TEST(NvtxSpan, NestedContextsAllocateNothing) {
+    std::vector<std::unique_ptr<nixl::trace::TraceBackend>> backends;
+    backends.push_back(std::make_unique<nvtx::NvtxTraceBackend>("nixl-unit"));
+    nixl::trace::CompositeTracer tracer(std::move(backends), 1.0);
+    const auto context =
+        nixl::trace::parseTraceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+    ASSERT_TRUE(context.has_value());
+    tracer.pushContext({*context, nixl::trace::RequestId{1}});
+    tracer.popContext();
+
+    const gtest::AllocationCounter allocations;
+    for (std::uint64_t request_id = 1; request_id <= 40; ++request_id) {
+        tracer.pushContext({*context, nixl::trace::RequestId{request_id}});
+    }
+    for (int depth = 0; depth < 40; ++depth) {
+        tracer.popContext();
+    }
+    EXPECT_EQ(allocations.count(), 0u);
+}

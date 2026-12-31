@@ -101,11 +101,12 @@ createRT(std::atomic<int> *terminate) {
                                 xferBenchConfig::etcd_endpoints,
                                 total,
                                 terminate,
-                                std::chrono::milliseconds(xferBenchConfig::etcd_barrier_poll_ms));
+                                std::chrono::milliseconds(xferBenchConfig::etcd_barrier_poll_ms),
+                                std::chrono::milliseconds(xferBenchConfig::etcd_msg_poll_ms));
         if (etcd_rt->setup() != 0) {
             std::cerr << "Failed to setup ETCD runtime" << std::endl;
             delete etcd_rt;
-            exit (EXIT_FAILURE);
+            exit(EXIT_FAILURE);
         }
         return etcd_rt;
     }
@@ -183,19 +184,23 @@ xferBenchWorker::~xferBenchWorker() {
     delete rt;
 }
 
-std::string xferBenchWorker::getName() const {
+std::string
+xferBenchWorker::getName() const {
     return name;
 }
 
-bool xferBenchWorker::isMasterRank() {
+bool
+xferBenchWorker::isMasterRank() {
     return (0 == rt->getRank());
 }
 
-bool xferBenchWorker::isInitiator() {
+bool
+xferBenchWorker::isInitiator() {
     return ("initiator" == name);
 }
 
-bool xferBenchWorker::isTarget() {
+bool
+xferBenchWorker::isTarget() {
     return ("target" == name);
 }
 
@@ -204,7 +209,8 @@ static_assert(std::atomic<int>::is_always_lock_free,
 
 std::atomic<int> xferBenchWorker::terminate = 0;
 
-void xferBenchWorker::signalHandler(int signal) {
+void
+xferBenchWorker::signalHandler(int signal) {
     static const char msg[] = "Ctrl-C received, exiting...\n";
     constexpr int stdout_fd = 1;
     constexpr int max_count = 1;
