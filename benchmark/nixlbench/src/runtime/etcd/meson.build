@@ -21,7 +21,7 @@ etcd_rt_sources = [
 etcd_rt_lib = static_library('etcd_rt',
   etcd_rt_sources,
   include_directories: inc_dir,
-  dependencies: [etcd_dep, absl_log_dep],
+  dependencies: [etcd_dep, nixl_log],
   install: true,
 )
 

@@ -60,15 +60,8 @@ if not nixl_lib.found() or not nixl_build.found() or not nixl_serdes.found()
     error('NIXL Libraries not found. Exiting.')
 endif
 
-# Abseil
-nixl_absl_lib = cpp.find_library('nixl_absl', dirs: [nixl_lib_path], required: false)
-if nixl_absl_lib.found()
-    absl_log_dep = declare_dependency(
-        dependencies: nixl_absl_lib,
-        include_directories: include_directories(nixl_path / 'include/nixl_absl'))
-else
-    absl_log_dep = dependency('absl_log')
-endif
+nixl_log_pc = nixl_lib_path / 'nixl/nixl-log.pc'
+nixl_log = dependency(nixl_log_pc, method: 'pkg-config')
 
 # CUDA (always probed; independent of ROCm)
 cuda_available = false
@@ -428,7 +421,7 @@ configure_file(
     install_dir: get_option('includedir') / 'nixlbench'
 )
 
-deps = [nixl_lib, nixl_build, nixl_serdes, absl_log_dep, openmp_dep, gflags_dep, tomlplusplus_dep, asio_dep]
+deps = [nixl_lib, nixl_build, nixl_serdes, nixl_log, openmp_dep, gflags_dep, tomlplusplus_dep, asio_dep]
 args = []
 if raw_cli_available
     deps += [cli11_dep]
@@ -501,6 +494,8 @@ if nvshmem_available
 
     nvcc_command = [nvcc, nvcc_args, '-o', '@OUTPUT@', '@INPUT@']
     nvcc_command += nvcc_cmd_files
+    nvcc_command += run_command('pkg-config', '--cflags-only-I', '--libs', nixl_log_pc,
+                                check: true).stdout().split()
 
     nixlbench_target = custom_target('nixlbench',
         input: 'src/main.cpp',

@@ -26,7 +26,7 @@ utils_deps = [
   openmp_dep,
   gflags_dep,
   nixl_lib,
-  absl_log_dep,
+  nixl_log,
   tomlplusplus_dep,
   dependency('dl', required: true),
 ]

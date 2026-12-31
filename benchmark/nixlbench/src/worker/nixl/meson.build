@@ -20,7 +20,7 @@ nixl_worker_sources = [
   'nixl_mem_region.h',
 ]
 
-nixl_worker_deps = [openmp_dep, nixl_lib, nixl_build, nixl_serdes, absl_log_dep, tomlplusplus_dep]
+nixl_worker_deps = [openmp_dep, nixl_lib, nixl_build, nixl_serdes, nixl_log, tomlplusplus_dep]
 if cuda_available
   nixl_worker_deps += [cuda_dep]
 endif

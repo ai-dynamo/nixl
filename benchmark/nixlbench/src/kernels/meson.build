@@ -9,7 +9,7 @@ if nixl_device_api_available
     'nixlbench_kernels',
     'nixlbench_device_launch.cu',
     include_directories: [inc_dir, include_directories('.')],
-    dependencies: [absl_log_dep, cuda_dep, ucx_dep, doca_gpunetio_dep],
+    dependencies: [nixl_log, cuda_dep, ucx_dep, doca_gpunetio_dep],
     cuda_args: ucx_device_cuda_args,
     override_options: ucx_device_override_options,
   )
