@@ -22,7 +22,9 @@ UCX_PLUGINS_DIR="/usr/lib64/ucx"
 NIXL_PLUGINS_DIR="/usr/local/nixl/lib/$ARCH-linux-gnu/plugins"
 OUTPUT_DIR="dist"
 BUILD_NIXL_EP="false"
+BUILD_NIXL_EP_RUNTIME="false"
 TORCH_VERSIONS=""
+ENABLE_GPUDIRECT_TCPXO_HW="false"
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -51,6 +53,15 @@ while [[ $# -gt 0 ]]; do
             shift
             shift
             ;;
+        --enable-gpudirect-tcpxo-hw)
+            if [[ "${2:-}" == "true" || "${2:-}" == "false" ]]; then
+                ENABLE_GPUDIRECT_TCPXO_HW=$2
+                shift 2
+            else
+                ENABLE_GPUDIRECT_TCPXO_HW="true"
+                shift
+            fi
+            ;;
         --help)
             echo "Usage: $0 [--python-version <python-version>] [--platform <platform>] [--output-dir <output-dir>] [--ucx-plugins-dir <ucx-plugins-dir>] [--nixl-plugins-dir <nixl-plugins-dir>]"
             echo "  --python-version: Python version to build the wheel for (default: $PYTHON_VERSION)"
@@ -58,8 +69,10 @@ while [[ $# -gt 0 ]]; do
             echo "  --output-dir: Directory to output the wheel to (default: $OUTPUT_DIR)"
             echo "  --ucx-plugins-dir: Directory to find UCX plugins in (default: $UCX_PLUGINS_DIR)"
             echo "  --nixl-plugins-dir: Directory to find NIXL plugins in (default: $NIXL_PLUGINS_DIR)"
-            echo "  --build-nixl-ep: Build wheel with nixl_ep package included (requires a CUDA sm_90 or newer target environment)"
+            echo "  --build-nixl-ep: Include the NIXL EP example (sm_90 or newer)"
+            echo "  --build-nixl-ep-runtime: Include the experimental topology-aware EP runtime (CUDA 13, sm_90 or newer)"
             echo "  --torch-versions: Comma-separated list of torch versions to build the wheel for (default: $TORCH_VERSIONS)"
+            echo "  --enable-gpudirect-tcpxo-hw [true|false]: Build GPUDirect-TCPXO with hardware support (RxDM/DXS + CUDA) (default: $ENABLE_GPUDIRECT_TCPXO_HW)"
             echo "  --help: Show this help message"
             echo ""
             echo "Must be executed from the root of the NIXL repository."
@@ -67,6 +80,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --build-nixl-ep)
             BUILD_NIXL_EP="true"
+            shift
+            ;;
+        --build-nixl-ep-runtime)
+            BUILD_NIXL_EP_RUNTIME="true"
             shift
             ;;
         --torch-versions)
@@ -81,8 +98,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [ "$BUILD_NIXL_EP" = "true" ] && [ -z "$TORCH_VERSIONS" ]; then
-    echo "ERROR: --build-nixl-ep requires --torch-versions" >&2
+if [[ "$BUILD_NIXL_EP" == "true" || "$BUILD_NIXL_EP_RUNTIME" == "true" ]] && [ -z "$TORCH_VERSIONS" ]; then
+    echo "ERROR: building an EP wheel requires --torch-versions" >&2
     exit 1
 fi
 
@@ -96,7 +113,7 @@ if [ "$CUDA_MAJOR" != "13" ]; then
     echo "ERROR: NIXL requires CUDA 13, found CUDA '${CUDA_MAJOR}'" >&2
     exit 1
 fi
-AUDITWHEEL_EXCLUDES="--exclude libcuda* --exclude libcufile* --exclude libcuobjclient* --exclude libssl* --exclude libcrypto* --exclude libefa* --exclude libhwloc* --exclude libfabric* --exclude libtorch* --exclude libc10* --exclude libdoca* --exclude libred_client* --exclude libred_async* --exclude liblz4*"
+AUDITWHEEL_EXCLUDES="--exclude libcuda* --exclude libcufile* --exclude libcuobjclient* --exclude libnvcomp* --exclude libssl* --exclude libcrypto* --exclude libefa* --exclude libhwloc* --exclude libfabric* --exclude libtorch* --exclude libc10* --exclude libdoca* --exclude libred_client* --exclude libred_async* --exclude liblz4* --exclude libwqs_store*"
 
 PKG_NAME="nixl-cu13"
 # torch wheel index, pinned in Dockerfile.manylinux.
@@ -108,20 +125,20 @@ case "$CU_TAG" in
         exit 1
         ;;
 esac
-./contrib/tomlutil.py --wheel-name $PKG_NAME pyproject.toml
+./contrib/tomlutil.py --wheel-name "$PKG_NAME" --build-nixl-ep-runtime "$BUILD_NIXL_EP_RUNTIME" pyproject.toml
 
 TORCH_STABLE_INDEX="https://download.pytorch.org/whl/${CU_TAG}"
 TORCH_NIGHTLY_INDEX="https://download.pytorch.org/whl/nightly/${CU_TAG}"
 
 # Build deps for the per-iteration venv; torch is installed separately.
 BUILD_DEPS=(
-    "meson"
-    "meson-python"
-    "pybind11"
-    "patchelf"
-    "pyyaml"
-    "types-PyYAML"
-    "setuptools>=80.9.0"
+    "meson==1.12.1"
+    "meson-python==0.22.1"
+    "pybind11==3.1.0"
+    "patchelf==0.19.3.0"
+    "pyyaml==6.0.5"
+    "types-PyYAML==6.0.12.20261220"
+    "setuptools==84.2.1"
 )
 
 # Slugify a dotted version (e.g. "2.13" -> "213", "3.10" -> "310") so it can
@@ -271,6 +288,13 @@ build_wheel() {
             -Csetup-args=-Dbuild_examples=true
         )
     fi
+    if [ "$BUILD_NIXL_EP_RUNTIME" = "true" ]; then
+        BUILD_ARGS+=(-Csetup-args=-Dbuild_nixl_ep_runtime=true)
+    fi
+    if [ -n "${NVCOMP_HOME:-}" ]; then
+        BUILD_ARGS+=("-Csetup-args=-Dnvcomp_path=$NVCOMP_HOME")
+    fi
+    BUILD_ARGS+=(-Csetup-args=-Denable_gpudirect_tcpxo_hw=$ENABLE_GPUDIRECT_TCPXO_HW)
     uv build "${BUILD_ARGS[@]}"
 
     deactivate
@@ -300,7 +324,7 @@ get_wheel_path() {
     echo "${wheels[0]}"
 }
 
-if [ "$BUILD_NIXL_EP" = "true" ] && [ -n "$TORCH_VERSIONS" ]; then
+if [[ "$BUILD_NIXL_EP" == "true" || "$BUILD_NIXL_EP_RUNTIME" == "true" ]]; then
     # Multi-torch: build the full wheel with the first torch, then merge
     # the per-torch .so from the others into it.
     IFS=',' read -ra TORCH_REQUESTED <<< "$TORCH_VERSIONS"
@@ -333,7 +357,7 @@ if [ "$BUILD_NIXL_EP" = "true" ] && [ -n "$TORCH_VERSIONS" ]; then
 
     for ((i=1; i<${#TORCH_ARRAY[@]}; i++)); do
         TORCH="${TORCH_ARRAY[$i]}"
-        echo "=== Building nixl_ep .so for torch ${TORCH} ==="
+        echo "=== Building EP extensions for torch ${TORCH} ==="
 
         EP_TMP=$(mktemp -d)
         build_wheel "$EP_TMP" "$TORCH"
@@ -345,11 +369,20 @@ if [ "$BUILD_NIXL_EP" = "true" ] && [ -n "$TORCH_VERSIONS" ]; then
         # into $BASE_WHL.
         TORCH_MM=$(echo "$TORCH" | tr -d '.')
         EP_WHL=$(get_wheel_path "$EP_TMP/dist")
-        ./contrib/wheel_merge.py \
-            --base-wheel "$BASE_WHL" \
-            --source-wheel "$EP_WHL" \
-            --pattern "nixl_ep_cpp_torch${TORCH_MM}.*" \
-            --target-dir "nixl_ep_cu13"
+        if [ "$BUILD_NIXL_EP" = "true" ]; then
+            ./contrib/wheel_merge.py \
+                --base-wheel "$BASE_WHL" \
+                --source-wheel "$EP_WHL" \
+                --pattern "nixl_ep_cpp_torch${TORCH_MM}.*" \
+                --target-dir "nixl_ep_cu13"
+        fi
+        if [ "$BUILD_NIXL_EP_RUNTIME" = "true" ]; then
+            ./contrib/wheel_merge.py \
+                --base-wheel "$BASE_WHL" \
+                --source-wheel "$EP_WHL" \
+                --pattern "nixl_ep_v2_cpp_torch${TORCH_MM}.*" \
+                --target-dir "nixl_cu${CUDA_MAJOR}/runtime/ep"
+        fi
 
         rm -rf "$EP_TMP"
     done

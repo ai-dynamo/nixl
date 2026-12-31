@@ -74,6 +74,18 @@ class BaseModelArch(ABC):
     def get_io_size(self, page_size: int = 1) -> int:
         raise NotImplementedError("Subclasses must implement this method")
 
+    def get_kv_size_per_token_across_tp(self, token_count: int = 1) -> int:
+        """
+        KV cache bytes per token summed over all tensor parallel ranks.
+
+        This equals get_kv_size_per_token() when TP shards the cache evenly.
+        It is larger when ranks keep replicated copies (more TP ranks than KV
+        heads, or an MLA latent shared by all heads), because every rank still
+        moves its own copy. Override it in models whose get_io_size() accounts
+        for such replication.
+        """
+        return self.get_kv_size_per_token(token_count)
+
     @abstractmethod
     def to_dict(self) -> Dict[str, Any]:
         """

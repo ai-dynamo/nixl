@@ -261,6 +261,68 @@
                     parent-credentials: true
         script-path: "{jjb_jenkinsfile}"  # Path to Jenkinsfile that defines the build steps
 
+# Template for the CMX test job (DOCA_MEMOS nixlbench smoke test)
+- job-template:
+    name: "{jjb_proj}-cmx"      # Will be expanded to 'nixl-ci-cmx'
+    project-type: pipeline
+    disabled: false
+    properties:
+        # Similar properties as dispatcher job
+        - github:
+            url: "{jjb_gh_url}"
+        - build-discarder:
+            days-to-keep: 14
+            num-to-keep: 1000
+        - inject:
+            keep-system-variables: true
+            properties-content: |
+              jjb_proj={jjb_proj}-cmx
+    description: Do NOT edit this job through the Web GUI !
+    concurrent: true
+    sandbox: true
+    # Test job parameters
+    parameters:
+        - string:
+            name: "sha1"
+            default: "{jjb_branch}"    # Default to 'main' branch
+            description: "Commit to be checked, usually set by PR"
+        - string:
+            name: "githubData"
+            default: ""
+            description: "Variables from post"
+        - string:
+            name: "conf_file"
+            default: ".ci/jenkins/lib/test-cmx-matrix.yaml"  # CMX test matrix configuration
+            description: "Job config file"
+        - bool:
+            name: "build_dockers"
+            default: false
+            description: "Force rebuild docker containers"
+        - string:
+            name: "DEBUG"
+            default: 0
+            description: "Enable debug prints and traces, valid values are 0-9"
+    # SCM configuration for the build job
+    pipeline-scm:
+        scm:
+            - git:
+                url: "{jjb_git}"
+                credentials-id: "{jjb_git_credentials}"
+                branches: ['$sha1']
+                shallow-clone: false
+                do-not-fetch-tags: false
+                # Configure refspec to handle branches, PRs, and tags
+                refspec: "{jjb_gh_refspec}"
+                browser: githubweb
+                browser-url: "{jjb_git}"
+                # Handle git submodules
+                submodule:
+                    disable: false
+                    recursive: true
+                    tracking: true
+                    parent-credentials: true
+        script-path: "{jjb_jenkinsfile}"  # Path to Jenkinsfile that defines the build steps
+
 # Template for the main test job that performs the actual test process
 - job-template:
     name: "{jjb_proj}-gpu"      # Will be expanded to 'nixl-ci-gpu'
@@ -327,7 +389,7 @@
                     parent-credentials: true
         script-path: "{jjb_jenkinsfile}"  # Path to Jenkinsfile that defines the build steps
 
-# Template for the DLCluster job that runs nixl_ep native elastic.py and vLLM+nixl_ep tests
+# Template for the DLCluster NIXL EP test job
 - job-template:
     name: "{jjb_proj}-dl-gpu-ep"      # Will be expanded to 'nixl-ci-dl-gpu-ep'
     project-type: pipeline
@@ -525,6 +587,72 @@
                     parent-credentials: true
         script-path: "{jjb_jenkinsfile}"  # Path to Jenkinsfile that defines the build steps
 
+# Template for the Vera Rubin GPU EP test job
+- job-template:
+    name: "{jjb_proj}-gpu-vr-ep"      # Will be expanded to 'nixl-ci-gpu-vr-ep'
+    project-type: pipeline
+    disabled: false
+    properties:
+        # Similar properties as dispatcher job
+        - github:
+            url: "{jjb_gh_url}"
+        - build-discarder:
+            days-to-keep: 14
+            num-to-keep: 1000
+        - inject:
+            keep-system-variables: true
+            properties-content: |
+              jjb_proj={jjb_proj}-gpu-vr-ep
+    description: Do NOT edit this job through the Web GUI !
+    concurrent: true
+    sandbox: true
+    # Test job parameters
+    parameters:
+        - string:
+            name: "sha1"
+            default: "{jjb_branch}"    # Default to 'main' branch
+            description: "Commit to be checked, usually set by PR"
+        - string:
+            name: "githubData"
+            default: ""
+            description: "Variables from post"
+        - string:
+            name: "conf_file"
+            default: ".ci/jenkins/lib/test-vr-ep-matrix.yaml"  # Vera Rubin EP test matrix configuration
+            description: "Job config file"
+        - string:
+            name: "UCX_VER"
+            default: ""
+            description: "UCX ref (branch/tag/commit) to build against. Empty uses the Dockerfile ARG UCX_VERSION default (kept per branch in one place); the nixl-ci-nightly job sets it to master."
+        - bool:
+            name: "build_dockers"
+            default: false
+            description: "Force rebuild docker containers"
+        - string:
+            name: "DEBUG"
+            default: 0
+            description: "Enable debug prints and traces, valid values are 0-9"
+    # SCM configuration for the build job
+    pipeline-scm:
+        scm:
+            - git:
+                url: "{jjb_git}"
+                credentials-id: "{jjb_git_credentials}"
+                branches: ['$sha1']
+                shallow-clone: false
+                do-not-fetch-tags: false
+                # Configure refspec to handle branches, PRs, and tags
+                refspec: "{jjb_gh_refspec}"
+                browser: githubweb
+                browser-url: "{jjb_git}"
+                # Handle git submodules
+                submodule:
+                    disable: false
+                    recursive: true
+                    tracking: true
+                    parent-credentials: true
+        script-path: "{jjb_jenkinsfile}"  # Path to Jenkinsfile that defines the build steps
+
 # Template for NIXL build container job
 # Builds and pushes NIXL and NIXLBench container images for x86_64 and aarch64
 # Triggered by nixl-verification-launcher and manual builds via parameters
@@ -546,7 +674,7 @@
       • Builds and pushes x86_64 &amp; aarch64 images with any NIXL/UCX version combination<br/>
       • Choose between <b>nixlbench</b> or <b>nixl</b> build targets<br/>
       • Optional latest tag update via <code>UPDATE_LATEST</code> parameter<br/>
-      • Images pushed to: https://artifactory.nvidia.com/sw-nbu-swx-nixl-docker-local/ <code>verification/nixlbench/</code> or <code>verification/nixl/</code> based on target<br/>
+      • Images pushed to: https://il.artifactory.nvidia.com/sw-nbu-swx-nixl-docker-local/ <code>verification/nixlbench/</code> or <code>verification/nixl/</code> based on target<br/>
       • You must be part of access-artifactory-nbu-swx-nixl-users DL group in order to work with these images<br/>
       • Triggered by <code>nixl-verification-launcher</code>
       <br/>
@@ -570,15 +698,15 @@
           description: "NIXL version to use (tag like 1.6.0, branch name, or commit hash)"
       - string:
           name: "UCX_VERSION"
-          default: "v1.23.x"
-          description: "UCX version to use (tag like v1.23.x, branch name, or commit hash)"
+          default: "v1.24.x"
+          description: "UCX version to use (tag like v1.24.x, branch name, or commit hash)"
       - string:
           name: "BASE_IMAGE"
           default: "nvcr.io/nvidia/cuda-dl-base"
           description: "Base Docker image for the container build"
       - string:
           name: "BASE_IMAGE_TAG"
-          default: "26.08-cuda13.4-devel-ubuntu24.04"
+          default: "26.11-cuda13.5-devel-ubuntu24.04"
           description: "Tag for the base Docker image"
       - string:
           name: "TAG_SUFFIX"
@@ -592,14 +720,12 @@
           description: >
             Update the latest tag for this architecture.<br/>
             When enabled, also creates: <code>&lt;base-image-tag&gt;-&lt;arch&gt;-latest</code><br/>
-            Example: <code>26.08-cuda13.4-devel-ubuntu24.04-aarch64-latest</code><br/>
+            Example: <code>26.11-cuda13.5-devel-ubuntu24.04-aarch64-latest</code><br/>
       - bool:
           name: "BUILD_NIXL_EP"
           default: true
           description: >
-            Build NIXL with EP example support (pass <code>--build-nixl-ep</code>).<br/>
-            Note: <code>build-container.sh</code> enables EP by default and has no
-            off-switch, so unchecking this does not disable EP.
+            Build NIXL with EP v1 example support.
       - bool:
           name: "BUILD_UCX_SPCX_PLUGIN"
           default: true
@@ -723,7 +849,7 @@
       • Builds for x86_64 and aarch64 (aarch64 via podman with QEMU)<br/>
       • Publishes multi-arch manifests after both arches succeed<br/>
       • Wheels pulled from <code>sw-nbu-swx-nixl-pypi-local/release/${{NIXL_VERSION}}/${{WHEEL_BUILD_ID}}/</code><br/>
-      • Images pushed to: https://artifactory.nvidia.com/sw-nbu-swx-nixl-docker-local/ under <code>verification/llm/{{vllm-cu13-nixl,sglang-cu13-nixl}}</code><br/>
+      • Images pushed to: https://il.artifactory.nvidia.com/sw-nbu-swx-nixl-docker-local/ under <code>verification/llm/{{vllm-cu13-nixl,sglang-cu13-nixl}}</code><br/>
       • For <b>rc0</b> leave the <code>BASE_IMAGE_*</code> params empty to use upstream defaults<br/>
       • For <b>rcN, N&gt;0</b> set each <code>BASE_IMAGE_*</code> to the matching rc0 image to isolate the verification to the NIXL change<br/>
       <i>Do NOT edit this job through the Jenkins GUI &mdash; managed by Jenkins Job Builder.</i>
@@ -773,7 +899,7 @@
             Optional override for the vllm-cu13 base image build-arg.<br/>
             Leave empty for <b>rc0</b> (uses the CUDA 13 default <code>docker.io/vllm/vllm-openai:latest</code>).<br/>
             For <b>rcN, N&gt;0</b> set to the corresponding rc0 image, e.g.<br/>
-            <code>artifactory.nvidia.com/sw-nbu-swx-nixl-docker-local/verification/llm/vllm-cu13-nixl:1.1.0-rc0</code>
+            <code>il.artifactory.nvidia.com/sw-nbu-swx-nixl-docker-local/verification/llm/vllm-cu13-nixl:1.1.0-rc0</code>
       - string:
           name: "BASE_IMAGE_SGLANG_CU13"
           default: ""
@@ -781,7 +907,7 @@
             Optional override for the sglang-cu13 base image build-arg.<br/>
             Leave empty to use upstream <code>docker.io/lmsysorg/sglang:latest-cu130-runtime</code> (rc0 default).<br/>
             For <b>rcN, N&gt;0</b> pin to the rc0 sglang-cu13-nixl image, e.g.<br/>
-            <code>artifactory.nvidia.com/sw-nbu-swx-nixl-docker-local/verification/llm/sglang-cu13-nixl:1.1.0-rc0</code>
+            <code>il.artifactory.nvidia.com/sw-nbu-swx-nixl-docker-local/verification/llm/sglang-cu13-nixl:1.1.0-rc0</code>
       - string:
           name: "TAG_SUFFIX"
           default: ""
@@ -888,7 +1014,7 @@
       • Brings up prefill + decode + proxy/router and runs smoke / perf / accuracy phases<br/>
       • Framework (vllm vs sglang) is auto-detected from the image URL<br/>
       • The URL must point to the multi-arch manifest tag (resolves to x86_64 on mizu nodes), e.g.<br/>
-      &nbsp;&nbsp;<code>artifactory.nvidia.com/sw-nbu-swx-nixl-docker-local/verification/llm/vllm-cu13-nixl:1.1.0-rc0</code><br/>
+      &nbsp;&nbsp;<code>il.artifactory.nvidia.com/sw-nbu-swx-nixl-docker-local/verification/llm/vllm-cu13-nixl:1.1.0-rc0</code><br/>
       <i>Do NOT edit this job through the Jenkins GUI &mdash; managed by Jenkins Job Builder.</i>
     concurrent: true
     sandbox: true
@@ -898,7 +1024,7 @@
           default: ""
           description: >
             Full URL of the LLM image to test (multi-arch manifest tag, e.g.
-            <code>artifactory.nvidia.com/sw-nbu-swx-nixl-docker-local/verification/llm/vllm-cu13-nixl:1.1.0-rc0</code>).<br/>
+            <code>il.artifactory.nvidia.com/sw-nbu-swx-nixl-docker-local/verification/llm/vllm-cu13-nixl:1.1.0-rc0</code>).<br/>
             Framework is auto-detected: URL containing <code>vllm</code> runs
             <code>test_vllm.sh</code>; URL containing <code>sglang</code> runs <code>test_sglang.sh</code>.
       - bool:
@@ -970,8 +1096,10 @@
       with <code>PUBLISH_DIR=release/&lt;ver&gt;</code><br/>
       • Release runs publish to <code>release/&lt;ver&gt;/&lt;build number&gt;/</code> &mdash;
       browse them at
-      <a href='https://artifactory.nvidia.com/ui/repos/tree/General/sw-nbu-swx-nixl-pypi-local/release'>sw-nbu-swx-nixl-pypi-local/release</a>.
+      <a href='https://il.artifactory.nvidia.com/ui/repos/tree/General/sw-nbu-swx-nixl-pypi-local/release'>sw-nbu-swx-nixl-pypi-local/release</a>.
       Each green build also links its own folder from the build description<br/>
+      • A green release run is then compared against the previous PyPI release; the wheel
+      inspection report lands next to the wheels and is mailed to <code>MAIL_TO</code><br/>
       • A run that does not end green deletes its release folder: a partial wheel set has to
       be rebuilt anyway, and leaving it would make the poller skip the commit<br/>
       • <i>Do NOT edit this job through the Jenkins GUI &mdash; managed by Jenkins Job Builder.</i>
@@ -998,7 +1126,7 @@
       - string:
           name: "MAIL_TO"
           default: "nixl-ci-alerts@exchange.nvidia.com"
-          description: "Recipient(s) for the failure report. Mail is sent only when the build fails."
+          description: "Recipient(s) for the failure report, sent only when the build is not green, and for the wheel inspection report of a release run."
       - string:
           name: "ci_refspec"
           default: "{jjb_branch}"
@@ -1071,7 +1199,7 @@
       - string:
           name: "MAIL_TO"
           default: "nixl-ci-alerts@exchange.nvidia.com"
-          description: "Recipient(s) for the failure report. Mail is sent only when the launcher itself fails to trigger."
+          description: "Recipient(s) of the failure report for a containers run; for a wheels run, passed to nixl-build-wheel as its MAIL_TO."
       - string:
           name: "ci_refspec"
           default: "{jjb_branch}"
@@ -1117,7 +1245,7 @@
             conf_file=.ci/jenkins/lib/build-wheel-release-poller-matrix.yaml
     description: >
       <b>NIXL release wheel poller</b><br/>
-      • Runs every 4 hours and scans all <code>release/*</code> branches (version &gt;= 1.4.0),
+      • Runs every 4 hours and scans all <code>release/*</code> branches (version &gt;= 1.6.1),
       looking for commits with no
       published wheel set under <code>sw-nbu-swx-nixl-pypi-local/release/</code> in Artifactory<br/>
       • Triggers <code>nixl-build-wheel</code> once per missing commit
@@ -1217,6 +1345,59 @@
                     parent-credentials: true
         script-path: "{jjb_jenkinsfile}"  # Path to Jenkinsfile that defines the build steps
 
+# Slurm queue monitor: mail about CI builds waiting long for a dlcluster slot.
+- job-template:
+    name: "{jjb_proj}-queue-monitor"
+    folder: "Devops"
+    project-type: pipeline
+    properties:
+      - build-discarder:
+          days-to-keep: 14
+          num-to-keep: 336    # Hourly - two weeks of runs
+      - inject:
+          keep-system-variables: true
+          properties-content: |
+            jjb_proj={jjb_proj}-queue-monitor
+            conf_file=.ci/jenkins/lib/slurm-queue-monitor-matrix.yaml
+    description: >
+      <b>NIXL CI Slurm queue monitor</b><br/>
+      • Mails the Teams channel about CI builds waiting 3 hours or more for a dlcluster slot,
+      once per build<br/>
+      • <i>Do NOT edit this job through the Jenkins GUI &mdash; managed by Jenkins Job Builder.</i>
+    concurrent: false    # Overlapping runs would report the same build twice
+    sandbox: true
+    triggers:
+      - timed: "H * * * *"
+    parameters:
+      - string:
+          name: "QUEUE_ALERT_AFTER"
+          default: "10800"
+          description: "Seconds an allocation may stay pending before its build is reported"
+      - string:
+          name: "ALERT_MAIL_TO"
+          default: ""
+          description: "Alert recipient(s) for a test run, which records nothing. Empty = the Teams channel."
+      - string:
+          name: "MAIL_TO"
+          default: "nixl-ci-alerts@exchange.nvidia.com"
+          description: "Recipient(s) of the mail sent when the monitor itself fails"
+      - string:
+          name: "sha1"
+          default: "{jjb_branch}"
+          description: "Commit to be checked"
+    pipeline-scm:
+        scm:
+            - git:
+                url: "{jjb_git}"
+                credentials-id: "{jjb_git_credentials}"
+                branches: ['$sha1']
+                refspec: "{jjb_gh_refspec}"
+                browser: githubweb
+                browser-url: "{jjb_git}"
+                submodule:
+                    disable: true    # The monitor reads only .ci files
+        script-path: "{jjb_jenkinsfile}"
+
 # Nightly UCX-master validation orchestrator.
 # Single scheduled job that fans out to the three GPU test jobs against UCX
 # master and emails one consolidated report (the one place nightly results are
@@ -1237,7 +1418,8 @@
     description: >
       <b>NIXL nightly UCX-master validation</b><br/>
       Runs <code>nixl-ci-gpu</code>, <code>nixl-ci-dl-gpu</code>,
-      <code>nixl-ci-dl-gpu-ep</code> and <code>nixl-ci-gpu-vr</code> against
+      <code>nixl-ci-dl-gpu-ep</code>, <code>nixl-ci-gpu-vr</code> and
+      <code>nixl-ci-gpu-vr-ep</code> against
       UCX <code>master</code> nightly and
       emails one consolidated pass/fail report.<br/>
       <i>Do NOT edit this job through the Jenkins GUI &mdash; managed by Jenkins Job Builder.</i>
@@ -1294,12 +1476,15 @@
         - "{jjb_proj}-build-llm-container"  # Create LLM (vllm/sglang) container builder job
         - "{jjb_proj}-test-llm-container"   # Create LLM container test job (SLURM)
         - "{jjb_proj}-gpu"        # Create gpu job
+        - "{jjb_proj}-cmx"        # Create cmx job
         - "{jjb_proj}-dl-gpu"   # Create dl-gpu job for dlcluster.nvidia.com
         - "{jjb_proj}-dl-gpu-ep"  # Create dl-gpu-ep job for NIXL EP on dlcluster.nvidia.com
         - "{jjb_proj}-gpu-vr"  # Create gpu-vr job for the Vera Rubin partition
+        - "{jjb_proj}-gpu-vr-ep"  # Create gpu-vr-ep job for NIXL EP on the Vera Rubin partition
         - "{jjb_proj}-build-wheel"  # Create build wheel job
         - "nixl-build-wheel"  # Create wheel verification job
         - "nixl-verification-launcher"  # Create verification build launcher job (wheel + container crons)
         - "nixl-build-wheel-release-poller"  # Create release wheel poller job
         - "{jjb_proj}-cleanup-artifacts"  # Create Artifactory cleanup job
+        - "{jjb_proj}-queue-monitor"  # Create Slurm queue monitor job
         - "{jjb_proj}-nightly"  # Create nightly UCX-master validation orchestrator

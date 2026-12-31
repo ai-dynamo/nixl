@@ -43,21 +43,25 @@ be `none`. Omit `ucx_error_handling_mode` or set it to `none`. If you set
 - **GDRCopy** is optional and recommended for CUDA GPU transfers.
 - For **CUDA** or **ROCm** buffers, build UCX with `--with-cuda` or
   `--with-rocm`, respectively.
+- Build UCX with `--enable-mt` when using a progress thread, dedicated transfer
+  threads, or `NIXL_THREAD_SYNC_RW`. NIXL checks each worker's thread mode at
+  creation and rejects a weaker mode.
 
 ## Backend Initialization Options
 
 `get_plugin_params("UCX")` in Python and `getPluginParams("UCX", ...)` in C++
 advertise defaults for `ucx_devices`, `num_workers`, `ucx_error_handling_mode`,
-`ucx_vram_memtype_hint`, and `ucx_num_device_channels`. The engine ignores
-`ucx_devices`. Pass `device_list` to `create_backend` or `createBackend` to
-select network devices.
+`ucx_vram_memtype_hint`, `ucx_num_device_channels`, and `ucx_max_notif_per_channel`.
+The engine ignores `ucx_devices`. Pass `device_list` to `create_backend` or
+`createBackend` to select network devices.
 
 | Option | Default | Description |
 | ------ | ------- | ----------- |
 | `num_workers` | `1` | Total shared and dedicated workers. The engine keeps at least one shared worker and assigns shared workers to calling threads round-robin by default. |
 | `device_list` | unset (UCX device selection) | Separate bare device names with the exact delimiter `", "` (comma and space). NIXL appends `:1` to each item when setting `NET_DEVICES`. |
 | `engine_config` | *(empty)* | Comma-separated UCX `KEY=VALUE` settings, such as `MAX_RMA_RAILS=1`. Values cannot contain commas. For multiple network devices, use `device_list` or `NIXL_UCX_NET_DEVICES`. |
-| `ucx_num_device_channels` | `4` | Sets the default for `RC_GDA_NUM_CHANNELS` with UCX 1.21 or newer. Must be at least `1`. |
+| `ucx_num_device_channels` | `""` | Number of UCX device API (GDA) channels on UCX 1.21 or newer. An explicit value of at least `1` overrides `RC_GDA_NUM_CHANNELS` in the environment. Leave empty to use the UCX configuration or the default of `4`. |
+| `ucx_max_notif_per_channel` | `""` | Maximum outstanding GDA notifications per peer and channel on UCX 1.24 or newer. An explicit value overrides `RC_GDA_MAX_NOTIF_PER_CHANNEL` in the environment. Leave empty to use the UCX configuration or the default of `0`. Zero disables notification reads. |
 | `num_threads` | `0` | Number of dedicated transfer threads (enables the thread pool engine). |
 | `split_batch_size` | `4096` with SGL enabled, otherwise `1024` | Minimum descriptor count for splitting a transfer across dedicated workers. The effective threshold is at least `num_threads`. |
 | `ucx_error_handling_mode` | `peer` (proxy uses `none`) | `peer` requests endpoint failure reporting. `none` permits transports that lack peer failure reporting. `failover` requires UCX 1.24 or newer and retries over another channel. See the [backend guide](../../../docs/BackendGuide.md#ucx-backend-initialization-options). |
@@ -88,7 +92,7 @@ setting is absent. Using a former name as a fallback logs a deprecation warning.
 | Variable | Default | Description |
 | -------- | ------- | ----------- |
 | `NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE` | unset | Overrides `ucx_error_handling_mode` when set to a supported mode. Invalid values are ignored with a warning. |
-| `NIXL_PLUGIN_UCX_SGL_ENABLE` | `true` with UCX SGL support, otherwise `false` | Enables scatter-gather list (SGL) offload for reads and writes on supported builds. Failover disables SGL offload. |
+| `NIXL_PLUGIN_UCX_SGL_ENABLE` | `true` on SGL-capable builds, otherwise `false` | Scatter-gather list (SGL) offload for reads and writes requires UCX 1.24 or newer at runtime. Failover disables offload. |
 | `NIXL_PLUGIN_UCX_WARNING_TIMEOUT` | `5000` ms | Warning interval while NIXL retries remote device memory-list creation on `UCS_ERR_NOT_CONNECTED`. Use integer milliseconds, such as `10000`. |
 | `NIXL_PLUGIN_UCX_EXPECTED_SONAME` | unset | A nonempty value must appear in the library path for `ucp_get_version_string` or plugin initialization fails. |
 | `NIXL_PLUGIN_UCX_DEEPBIND` | `false` | Requests `RTLD_DEEPBIND` for the dynamic UCX plugin on platforms that support it. An invalid boolean value logs a warning and enables the flag. |

@@ -73,6 +73,7 @@ enum class SendStatus : uint8_t {
 
 enum class SendId : uint64_t {
     kInvalid = 0,
+    kUnused = 1,
 };
 
 enum class PeerHandle : int {
@@ -273,10 +274,12 @@ public:
 
     Peer(ManagedFileDescriptor &&fd,
          AgentAddress socket_addr,
-         std::optional<AgentAddress> service_addr = std::nullopt)
+         std::optional<AgentAddress> service_addr = std::nullopt,
+         bool track_send_status = false)
         : fd_(std::move(fd)),
           socket_addr_(socket_addr),
-          service_addr_(service_addr) {}
+          service_addr_(service_addr),
+          track_send_status_(track_send_status) {}
 
     inline const ManagedFileDescriptor &
     fd() const {
@@ -358,6 +361,7 @@ private:
      */
     std::optional<size_t> expected_len_{std::nullopt};
     std::deque<PendingSend> send_queue_;
+    const bool track_send_status_;
 };
 
 struct BasePeerEvent {
@@ -477,7 +481,8 @@ public:
     ControlChannel(std::string nic_name,
                    absl::Duration heartbeat_send_period,
                    absl::Duration heartbeat_timeout,
-                   EventCallback absl_nonnull event_callback);
+                   EventCallback absl_nonnull event_callback,
+                   bool track_send_status = false);
 
     ~ControlChannel() {
         Stop();
@@ -606,6 +611,7 @@ private:
     /**
      * @brief Used to synchronize between callers of CheckSendStatus and the epoll thread
      */
+    const bool track_send_status_;
     absl::Mutex send_statuses_mutex_;
     absl::flat_hash_map<SendId, SendStatus> send_statuses_ ABSL_GUARDED_BY(send_statuses_mutex_);
 

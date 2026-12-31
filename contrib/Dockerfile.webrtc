@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+ARG BASE_IMAGE="docker.io/library/ubuntu"
+ARG BASE_IMAGE_TAG="22.04"
+
+FROM ${BASE_IMAGE}:${BASE_IMAGE_TAG} AS builder
+
+ARG APT_MIRROR=""
+ARG NPROC
+
+COPY contrib/build-webrtc.sh contrib/webrtc.patch /workspace/
+RUN /workspace/build-webrtc.sh
+
+FROM scratch
+COPY --from=builder /usr/local/webrtc /

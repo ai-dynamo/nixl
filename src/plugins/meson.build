@@ -13,12 +13,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+if 'UCX' in static_plugins and not enabled_plugins.get('UCX')
+    error('UCX cannot be listed in static_plugins when UCX is disabled')
+endif
+
 if enabled_plugins.get('UCX')
-    if not ucx_dep.found() and is_explicit_enable
+    if not ucx_dep.found() and (is_explicit_enable or 'UCX' in static_plugins)
         error('UCX plugin requested but UCX dependency not found')
     elif ucx_dep.found()
         subdir('ucx')
     endif
+endif
+
+if 'NVCOMP' in static_plugins
+    error('NVCOMP does not support -Dstatic_plugins=NVCOMP')
+endif
+if enabled_plugins.get('NVCOMP')
+    subdir('nvcomp')
 endif
 
 if enabled_plugins.get('POSIX')
@@ -31,6 +42,10 @@ endif
 
 if enabled_plugins.get('REDIS')
     subdir('redis')
+endif
+
+if enabled_plugins.get('WQS')
+    subdir('wqs')
 endif
 
 if 'DAOS' in static_plugins and not enabled_plugins.get('DAOS')
@@ -175,6 +190,26 @@ if enabled_plugins.get('DOCA_MEMOS')
     # tests; the plugin meson.build short-circuits internally when the DOCA
     # dependencies are missing.
     subdir('doca_memos')
+endif
+
+if 'TCPXO' in static_plugins and not enabled_plugins.get('TCPXO')
+    error('TCPXO listed in static_plugins must also be enabled')
+endif
+
+if enabled_plugins.get('TCPXO')
+    if host_machine.cpu_family() != 'x86_64'
+        if is_explicit_enable or ('TCPXO' in static_plugins)
+            error('TCPXO plugin is only supported on x86_64')
+        endif
+        message('Skipping TCPXO plugin on non-x86_64 host (' + host_machine.cpu_family() + ')')
+    else
+        tcpxo_cuda_ok = cuda_dep.found() or not get_option('enable_gpudirect_tcpxo_hw')
+        if not tcpxo_cuda_ok and (is_explicit_enable or ('TCPXO' in static_plugins))
+            error('TCPXO plugin requested but CUDA dependency not found')
+        elif tcpxo_cuda_ok
+            subdir('gpudirect_tcpxo')
+        endif
+    endif
 endif
 
 subdir('telemetry')

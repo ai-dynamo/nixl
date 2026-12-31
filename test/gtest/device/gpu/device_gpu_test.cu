@@ -18,18 +18,15 @@
 #include "device_gpu_agent.h"
 #include "common.h"
 #include "device_gpu_mem_buffer.h"
+#include "common/hw_info.h"
 
 #include <nixl.h>
 #include <gpu/nixl_device.cuh>
 
 #include <gtest/gtest.h>
 
-#include <algorithm>
 #include <chrono>
-#include <filesystem>
-#include <fstream>
 #include <string>
-#include <system_error>
 #include <thread>
 
 namespace {
@@ -46,25 +43,6 @@ globalTimerNs() {
     uint64_t ns;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(ns));
     return ns;
-}
-
-[[nodiscard]] bool
-hasActiveIbPort() {
-    namespace fs = std::filesystem;
-    const auto is_port_active = [](const fs::directory_entry &port) {
-        std::ifstream state_file(port.path() / "state");
-        std::string state;
-        return std::getline(state_file, state) && (state == "4: ACTIVE");
-    };
-    const auto has_active_port = [&](const fs::directory_entry &dev) {
-        std::error_code ec;
-        const fs::directory_iterator ports(dev.path() / "ports", ec);
-        return std::any_of(begin(ports), end(ports), is_port_active);
-    };
-
-    std::error_code ec;
-    const fs::directory_iterator devs("/sys/class/infiniband", ec);
-    return std::any_of(begin(devs), end(devs), has_active_port);
 }
 } // namespace
 
@@ -102,7 +80,8 @@ putAndComplete(const memViewElem &src,
     auto status = put(src, dst, bytes, channel_id, put_flags, &xfer_status);
     assert(status == NIXL_IN_PROG);
     if (put_flags & flags::defer) {
-        status = flush(dst.mvh, channel_id);
+        xferStatusH flush_status;
+        status = flush(dst.mvh, channel_id, flush_status);
         assert(status == NIXL_SUCCESS);
     } else {
         waitPostedWithSystemFence(status, xfer_status);
@@ -165,7 +144,7 @@ protected:
             GTEST_SKIP() << "UCX direct GPU API is unavailable";
         }
 #endif
-        if (!hasActiveIbPort()) {
+        if (::nixl::hwInfo::instance().numActiveIbPorts == 0) {
             GTEST_SKIP() << "No active IB port";
         }
         int count;

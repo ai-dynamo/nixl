@@ -72,8 +72,10 @@ The CI runner uses podman-in-container. `build-container.sh` is called inside th
 
 The Dockerfile has two stages:
 
-- **`wheel_base`** — builds all slow dependencies (hwloc, OpenSSL, Abseil, gRPC, etcd, curl, AWS SDK, libxml2, Azure SDK, Rust, DOCA, gdrcopy, libfabric, Python/uv, UCX). Built and pushed to Artifactory by CI-demo when `CI_IMAGE_TAG` changes. This stage is never rebuilt per-PR.
+- **`wheel_base`** — builds all slow dependencies (hwloc, OpenSSL, Abseil, gRPC, etcd, curl, AWS SDK, libxml2, Azure SDK, Rust, DOCA, gdrcopy, libfabric, Python/uv, UCX, and WebRTC on x86_64). Built and pushed to Artifactory by CI-demo when `CI_IMAGE_TAG` changes. This stage is never rebuilt per-PR.
 - **`wheel`** — `FROM $wheel_base AS wheel` — builds NIXL itself and runs `build-wheel.sh`. The `wheel_base` ARG is overridden to the Artifactory URL so this stage pulls the pre-built image as its base; only ~16 steps run per PR.
+
+WebRTC, needed for GPUDirect-TCPXO hardware support, needs Ubuntu 22.04, so it is compiled in a separate stage and copied into `wheel_base`. It is opt-in: CI passes `--build-arg WEBRTC_IMAGE=webrtc_${arch}`, and the default (`scratch`) skips it.
 
 ```dockerfile
 ARG BASE_IMAGE
@@ -135,13 +137,13 @@ The standalone job (`nixl-build-wheel`) builds its own `wheel_base` images per r
 | `NIXL_SPCX_PLUGIN_REPO_URL` | Git URL of the plugin repo | `ucx-plugin-gitlab-url` | Secret text |
 | `NIXL_GITLAB_TOKEN` | GitLab token (`read_repository` scope) used via a git credential helper so it never appears in URLs, argv, or git error output | `svc-nixl-gitlab-token` | Username/Password (token in password field) |
 
-The plugin ref defaults to `v0.3.x` and is selectable with `--ucx-spcx-plugin-ref`. This source-cloning path serves the standalone `nixl-ci-build-container` verification job (`BUILD_UCX_SPCX_PLUGIN`, uncheck to disable) and the QA/release invocations of `build-container.sh`, all of which bind both credentials into the environment. It is not enabled in the PR CI pipeline: `nixl-ci-build-container-pr` never passes it, so the `ARG` default of `false` applies.
+The plugin ref defaults to `v0.4.x` and is selectable with `--ucx-spcx-plugin-ref`. This source-cloning path serves the standalone `nixl-ci-build-container` verification job (`BUILD_UCX_SPCX_PLUGIN`, uncheck to disable) and the QA/release invocations of `build-container.sh`, all of which bind both credentials into the environment. It is not enabled in the PR CI pipeline: `nixl-ci-build-container-pr` never passes it, so the `ARG` default of `false` applies.
 
 #### Per-PR: pre-built plugin module
 
 `nixl-ci-build-wheel` never clones or builds the plugin. Its `pipeline_start` triggers `nixl-ci-compile-ucx-plugin`, whose definition, matrix and build scripts all live in the closed-source plugin repo, and which runs on the NIXL Jenkins so it can write to the shared PVC. That job builds both arches against the same `wheel_base` image this job will use, and stages the module under `SPCX_STAGING_ROOT/<build>/<arch>/`. The Build Wheel step passes it to `build-container.sh --ucx-spcx-plugin-install <dir>`, which copies it into the build context as `ucx-spcx-plugin-install/` for the Dockerfile to install into the UCX plugins dir. No gitlab credentials are needed on this path, and a compile failure fails the job before any wheel is built.
 
-The split exists because this repo is public and everything in a PR's checkout — Dockerfiles, build scripts, CI matrices — is editable by whoever opened the PR. Cloning the plugin here would put its read credential and its source inside PR-authored code, in a job whose console can be published back to the PR. Only the built module and a pass/fail cross back; the build log stays in the plugin job. Which plugin ref gets built is that job's own default rather than anything pinned here: the plugin developers own those updates, so a bump needs no change on this side. The `build-container.sh` default above still applies to the container path.
+The split exists because this repo is public and everything in a PR's checkout - Dockerfiles, build scripts, CI matrices - is editable by whoever opened the PR. Cloning the plugin here would put its read credential and its source inside PR-authored code, in a job whose console can be published back to the PR. Only the built module and a pass/fail cross back; the build log stays in the plugin job. Both `nixl-ci-build-wheel` and `nixl-build-wheel` explicitly pass `UCX_SPCX_PLUGIN_REF` (`v0.4.x`) as the downstream job's `sha1` parameter, paired with UCX `v1.24.x` in `wheel_base`. Update the UCX and plugin refs together when changing this pairing. The `build-container.sh` default above still applies to the container path.
 
 ### Key Dependencies Installed
 
@@ -347,12 +349,12 @@ This is handled by `contrib/tomlutil.py` which modifies `pyproject.toml` during 
 ### PyPI Repository Configuration
 ```yaml
 credentials:
-  - credentialsId: 'svc-nixl-new-artifactory-token'
+  - credentialsId: 'svc-nixl-il-artifactory-token'
     usernameVariable: 'ARTIFACTORY_USER'
     passwordVariable: 'ARTIFACTORY_TOKEN'
 
 env:
-  ARTIFACTORY_PYPI_URL: https://artifactory.nvidia.com/artifactory/api/pypi/sw-nbu-sxw-nixl-pypi-local
+  ARTIFACTORY_PYPI_URL: https://il.artifactory.nvidia.com/artifactory/api/pypi/sw-nbu-sxw-nixl-pypi-local
 ```
 
 ### Wheel Upload Process
@@ -380,11 +382,11 @@ Users can install wheels from Artifactory:
 ```bash
 # Using pip with extra index
 pip install nixl-cu13 \
-  --extra-index-url https://artifactory.nvidia.com/artifactory/api/pypi/sw-nbu-sxw-nixl-pypi-local
+  --extra-index-url https://il.artifactory.nvidia.com/artifactory/api/pypi/sw-nbu-sxw-nixl-pypi-local
 
 # Or configure in pip.conf
 [global]
-extra-index-url = https://artifactory.nvidia.com/artifactory/api/pypi/sw-nbu-sxw-nixl-pypi-local
+extra-index-url = https://il.artifactory.nvidia.com/artifactory/api/pypi/sw-nbu-sxw-nixl-pypi-local
 ```
 
 ## 8. Troubleshooting
