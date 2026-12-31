@@ -455,7 +455,7 @@ void nixlHf3fsEngine::waitForIOsThread(void* handle, void *utils)
         if (hf3fs_handle->completed_ios.load(std::memory_order_relaxed) >=
             hf3fs_handle->submitted_ios.load(std::memory_order_relaxed)) {
             if (seen_error) {
-                break;  // All IOs drained after error, safe to exit.
+                break; // All IOs drained after error, safe to exit.
             }
             if (io_status->stop_thread.load(std::memory_order_relaxed)) {
                 break;
@@ -496,24 +496,22 @@ void nixlHf3fsEngine::waitForIOsThread(void* handle, void *utils)
                     if (cqes[i].result < 0) {
                         // Write error message before "publishing" it.
                         io_status->error_message = absl::StrFormat(
-                            "Error: I/O operation completed with error: %d",
-                            cqes[i].result);
-                        io_status->error_status.store(NIXL_ERR_BACKEND,
-                                                      std::memory_order_release);
+                            "Error: I/O operation completed with error: %d", cqes[i].result);
+                        io_status->error_status.store(NIXL_ERR_BACKEND, std::memory_order_release);
                         seen_error = true;
                     } else {
-                        nixlHf3fsIO* io = (nixlHf3fsIO*)cqes[i].userdata;
+                        nixlHf3fsIO *io = (nixlHf3fsIO *)cqes[i].userdata;
                         // A read that reaches the end of file completes with fewer bytes.
-                        if (io->is_read &&
-                            static_cast<size_t>(cqes[i].result) < io->size) {
+                        if (io->is_read && static_cast<size_t>(cqes[i].result) < io->size) {
                             io_status->error_message = absl::StrFormat(
                                 "Error: short read: got %d of %u bytes at offset %u",
-                                cqes[i].result, io->size, io->offset);
+                                cqes[i].result,
+                                io->size,
+                                io->offset);
                             io_status->error_status.store(NIXL_ERR_BACKEND,
                                                           std::memory_order_release);
                             seen_error = true;
-                        } else if (io->is_read &&
-                                   io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) {
+                        } else if (io->is_read && io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) {
                             memcpy(io->addr, io->iov.base, io->size);
                         }
                     }
