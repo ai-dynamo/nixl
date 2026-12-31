@@ -442,17 +442,33 @@ void nixlHf3fsEngine::waitForIOsThread(void* handle, void *utils)
     nixlH3fsThreadStatus* io_status = &hf3fs_handle->io_status;
     hf3fs_cqe* cqes = new hf3fs_cqe[NUM_CQES];
 
-    while (!io_status->stop_thread.load(std::memory_order_relaxed) &&
-           (io_status->error_status == NIXL_SUCCESS)) {
-        // Check if we've processed all IOs
+    // After an error, keep draining completions so that no in-flight I/O
+    // can still access caller buffers when checkXfer() returns the error.
+    // The error_status is published immediately so checkXfer() sees it;
+    // cleanupIOThread() will join this thread, blocking until drain finishes.
+    bool seen_error = false;
+
+    while (true) {
+        // Check if we've processed all IOs.
         // Dual loads without joint locking is ok here because only this thread
         // modifies completed_ios.
         if (hf3fs_handle->completed_ios.load(std::memory_order_relaxed) >=
             hf3fs_handle->submitted_ios.load(std::memory_order_relaxed)) {
+            if (seen_error) {
+                break;  // All IOs drained after error, safe to exit.
+            }
+            if (io_status->stop_thread.load(std::memory_order_relaxed)) {
+                break;
+            }
             // User may call postXfer multiple times, so we could not exit yet,
             // so we must wait for stop condition
             sched_yield();
             continue;
+        }
+
+        // If a normal stop is requested (no error to drain), exit.
+        if (!seen_error && io_status->stop_thread.load(std::memory_order_relaxed)) {
+            break;
         }
 
         // Use a short timeout to allow thread to check stop condition
@@ -476,32 +492,38 @@ void nixlHf3fsEngine::waitForIOsThread(void* handle, void *utils)
 
         if (num_completed > 0) {
             for (int i = 0; i < num_completed; i++) {
-                if (cqes[i].result < 0) {
-                    // Write error message before "publishing" it to the other thread.
-                    io_status->error_message = absl::StrFormat(
-                        "Error: I/O operation completed with error: %d", cqes[i].result);
-                    io_status->error_status.store(NIXL_ERR_BACKEND, std::memory_order_release);
-                    break;
+                if (!seen_error) {
+                    if (cqes[i].result < 0) {
+                        // Write error message before "publishing" it.
+                        io_status->error_message = absl::StrFormat(
+                            "Error: I/O operation completed with error: %d",
+                            cqes[i].result);
+                        io_status->error_status.store(NIXL_ERR_BACKEND,
+                                                      std::memory_order_release);
+                        seen_error = true;
+                    } else {
+                        nixlHf3fsIO* io = (nixlHf3fsIO*)cqes[i].userdata;
+                        // A read that reaches the end of file completes with fewer bytes.
+                        if (io->is_read &&
+                            static_cast<size_t>(cqes[i].result) < io->size) {
+                            io_status->error_message = absl::StrFormat(
+                                "Error: short read: got %d of %u bytes at offset %u",
+                                cqes[i].result, io->size, io->offset);
+                            io_status->error_status.store(NIXL_ERR_BACKEND,
+                                                          std::memory_order_release);
+                            seen_error = true;
+                        } else if (io->is_read &&
+                                   io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) {
+                            memcpy(io->addr, io->iov.base, io->size);
+                        }
+                    }
                 }
 
-                nixlHf3fsIO* io = (nixlHf3fsIO*)cqes[i].userdata;
-                // A read that reaches the end of the file completes with fewer bytes.
-                if (io->is_read && static_cast<size_t>(cqes[i].result) < io->size) {
-                    // Write error message before "publishing" it to the other thread.
-                    io_status->error_message =
-                        absl::StrFormat("Error: short read: got %d of %u bytes at offset %u",
-                                        cqes[i].result,
-                                        io->size,
-                                        io->offset);
-                    io_status->error_status.store(NIXL_ERR_BACKEND, std::memory_order_release);
-                    break;
-                }
-
-                if (io->is_read && io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) {
-                    memcpy(io->addr, io->iov.base, io->size);
-                }
-
-                hf3fs_handle->completed_ios.fetch_add(1, std::memory_order_relaxed);
+                // Always count the completion so that all in-flight IOs are
+                // drained before the thread exits.  Use release ordering so
+                // that checkXfer() can observe the error via acquire on
+                // completed_ios.
+                hf3fs_handle->completed_ios.fetch_add(1, std::memory_order_release);
             }
         }
     }
@@ -533,11 +555,22 @@ nixl_status_t nixlHf3fsEngine::checkXfer(nixlBackendReqH* handle) const
         HF3FS_LOG_RETURN(error_status, error_message);
     }
 
-    // Dual loads without joing locking is ok here because Agent-level locking does
+    // Dual loads without joining locking is ok here because Agent-level locking does
     // not allow submitted_ios to change via postXfer() concurrently to this function.
-    if (hf3fs_handle->completed_ios.load(std::memory_order_relaxed) <
+    if (hf3fs_handle->completed_ios.load(std::memory_order_acquire) <
         hf3fs_handle->submitted_ios.load(std::memory_order_relaxed)) {
         return NIXL_IN_PROG;
+    }
+
+    // All IOs complete.  Re-check for an error that may have been published
+    // concurrently with the last completion (the IO thread stores error_status
+    // with release before incrementing completed_ios with release).
+    const nixl_status_t late_error =
+        hf3fs_handle->io_status.error_status.load(std::memory_order_acquire);
+    if (late_error != NIXL_SUCCESS) {
+        const std::string error_message = hf3fs_handle->io_status.error_message;
+        cleanupIOThread(hf3fs_handle);
+        HF3FS_LOG_RETURN(late_error, error_message);
     }
 
     cleanupIOThread(hf3fs_handle);

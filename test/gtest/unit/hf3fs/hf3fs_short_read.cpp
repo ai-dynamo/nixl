@@ -142,7 +142,8 @@ hf3fs_wait_for_ios(const hf3fs_ior *ior, hf3fs_cqe *cqes, int cqec, int, const t
 
 namespace gtest::hf3fs {
 
-constexpr size_t io_size = 8192;
+// Two pages: a page multiple for dram_zc registration on any page size.
+const size_t io_size = static_cast<size_t>(sysconf(_SC_PAGESIZE)) * 2;
 constexpr char file_byte = 0x11;
 constexpr char stale_byte = 0x55;
 
