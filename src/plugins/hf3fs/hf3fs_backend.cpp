@@ -485,6 +485,18 @@ void nixlHf3fsEngine::waitForIOsThread(void* handle, void *utils)
                 }
 
                 nixlHf3fsIO* io = (nixlHf3fsIO*)cqes[i].userdata;
+                // A read that reaches the end of the file completes with fewer bytes.
+                if (io->is_read && static_cast<size_t>(cqes[i].result) < io->size) {
+                    // Write error message before "publishing" it to the other thread.
+                    io_status->error_message =
+                        absl::StrFormat("Error: short read: got %d of %u bytes at offset %u",
+                                        cqes[i].result,
+                                        io->size,
+                                        io->offset);
+                    io_status->error_status.store(NIXL_ERR_BACKEND, std::memory_order_release);
+                    break;
+                }
+
                 if (io->is_read && io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) {
                     memcpy(io->addr, io->iov.base, io->size);
                 }
