@@ -711,29 +711,29 @@ nixlUcclEngine::checkXfer(nixlBackendReqH *handle) const {
         return NIXL_ERR_BACKEND;
     }
 
-    bool is_done = uccl_engine_xfer_status(conn, uccl_handle->transfer_id);
-    if (is_done) {
-        if (!uccl_handle->notif_msg) {
-            return NIXL_SUCCESS;
-        }
-        nixlSerDes ser_des;
-        ser_des.addStr("msg", *uccl_handle->notif_msg);
-
-        // Notifications are variable-length; no backend-side size cap.
-        notify_msg_v_t notify_msg;
-        notify_msg.name = local_agent_name_;
-        notify_msg.msg = ser_des.exportStr();
-
-        int result = uccl_engine_send_notif_v(conn, &notify_msg);
-        if (result < 0) {
-            NIXL_ERROR << "Failed to send notify message";
-            return NIXL_ERR_BACKEND;
-        }
-        NIXL_DEBUG << "Transfer complete, sent notification: " << *uccl_handle->notif_msg;
+    const auto state = uccl_engine_xfer_poll(conn, uccl_handle->transfer_id);
+    if (state == UCCL_XFER_PENDING) {
+        return NIXL_IN_PROG;
+    }
+    if (state != UCCL_XFER_DONE) {
+        return NIXL_ERR_BACKEND;
+    }
+    if (!uccl_handle->notif_msg) {
         return NIXL_SUCCESS;
     }
 
-    return NIXL_IN_PROG;
+    nixlSerDes ser_des;
+    ser_des.addStr("msg", *uccl_handle->notif_msg);
+    notify_msg_v_t notify_msg;
+    notify_msg.name = local_agent_name_;
+    notify_msg.msg = ser_des.exportStr();
+
+    if (uccl_engine_send_notif_v(conn, &notify_msg) < 0) {
+        NIXL_ERROR << "Failed to send notify message";
+        return NIXL_ERR_BACKEND;
+    }
+    NIXL_DEBUG << "Transfer complete, sent notification: " << *uccl_handle->notif_msg;
+    return NIXL_SUCCESS;
 }
 
 nixl_status_t

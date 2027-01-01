@@ -99,6 +99,7 @@ if $TEST_LIBFABRIC ; then
 fi
 ./bin/nixl_etcd_example
 ./bin/ucx_backend_test
+if [ -x ./bin/uccl_completion ]; then ./bin/uccl_completion; fi
 mkdir -p /tmp/telemetry_test
 NIXL_TELEMETRY_ENABLE=y NIXL_TELEMETRY_DIR=/tmp/telemetry_test ./bin/agent_example &
 sleep 5

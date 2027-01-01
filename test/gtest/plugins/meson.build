@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-if enabled_plugins.get('UCCL')
+if is_variable('uccl_backend_lib')
     subdir('uccl')
 endif
 
