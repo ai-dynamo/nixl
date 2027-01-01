@@ -197,4 +197,29 @@ fi_info -l
 fi_info -p efa
 ```
 
+**Slow same-host transfers on EFA with many small descriptors:**
+
+On EFA, libfabric routes transfers between processes on the same host through its shared-memory (shm) provider by default. For CUDA device memory, shm moves large descriptors faster than the EFA device, but completes far fewer descriptors per second. A transfer request with thousands of small descriptors, such as a KV cache pull with one descriptor per block per layer, can therefore run several times slower than over EFA. The libfabric EFA variable `FI_EFA_ENABLE_SHM_TRANSFER=0`, set in every process, keeps all same-host transfers on EFA:
+
+```bash
+FI_EFA_ENABLE_SHM_TRANSFER=0 <your NIXL application>
+```
+
+This is a trade-off, not a fix: it also moves large descriptors, and same-host host-memory transfers, off shm. Whether it helps depends on the descriptor sizes of your workload and on the NIXL version:
+
+- Before [#2597](https://github.com/ai-dynamo/nixl/pull/2597), the plugin ran shm's CUDA copies on the wrong device for buffers outside GPU 0, which limited shm to about 40K descriptors per second and staged copies through host memory. EFA was faster at every size.
+- With #2597, shm copies are peer-to-peer. shm is much faster for large descriptors, and EFA is still faster for descriptors smaller than about 256 KB.
+
+Measured on one p6-b200.48xlarge (libfabric 2.6.0amzn1.0), reading a 256 MB VRAM buffer on GPU 4 from GPU 0 in another process on the same host, in one transfer request:
+
+| Descriptor size | Count | shm, before #2597 | shm, with #2597 | `FI_EFA_ENABLE_SHM_TRANSFER=0` |
+|--|--|--|--|--|
+| 16 KB | 16,384 | 0.62 GB/s | 4.1 GB/s | 19.8 GB/s |
+| 64 KB | 4,096 | 2.5 GB/s | 16.1 GB/s | 47.3 GB/s |
+| 256 KB | 1,024 | 13.2 GB/s | 56.1 GB/s | 46.9 GB/s |
+| 1 MB | 256 | 30.4 GB/s | 193 GB/s | 47.7 GB/s |
+| 256 MB | 1 | 34.9 GB/s | 734 GB/s | 48.4 GB/s |
+
+WRITE shows the same pattern. Transfers between hosts never use shm. On AWS Neuron (Trainium) hosts, NIXL v1.5.0 and later already disables shm on every rail; on older releases, set `FI_EFA_ENABLE_SHM_TRANSFER=0` there as well.
+
 For additional support, check the NIXL documentation and Libfabric provider-specific guides.
