@@ -53,6 +53,9 @@ public:
                    size_t offset,
                    put_object_callback_t callback) override;
 
+    static std::shared_ptr<Aws::IOStreamFactory>
+    makeGetObjectStreamFactory(uintptr_t data_ptr, size_t data_len);
+
     void
     getObjectAsync(std::string_view key,
                    uintptr_t data_ptr,

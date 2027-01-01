@@ -100,6 +100,20 @@ awsS3Client::putObjectAsync(std::string_view key,
         nullptr);
 }
 
+std::shared_ptr<Aws::IOStreamFactory>
+awsS3Client::makeGetObjectStreamFactory(uintptr_t data_ptr, size_t data_len) {
+    auto preallocated_stream_buf = Aws::MakeShared<Aws::Utils::Stream::PreallocatedStreamBuf>(
+        "GetObjectStreamBuf", reinterpret_cast<unsigned char *>(data_ptr), data_len);
+    return Aws::MakeShared<Aws::IOStreamFactory>(
+        "GetObjectStreamFactory", [preallocated_stream_buf]() -> Aws::IOStream * {
+            // A retry reuses this buffer after a partial GET or an error body.
+            preallocated_stream_buf->pubseekpos(0, std::ios_base::in);
+            preallocated_stream_buf->pubseekpos(0, std::ios_base::out);
+            return Aws::New<Aws::IOStream>("GetObjectResponseStream",
+                                           preallocated_stream_buf.get());
+        });
+}
+
 /**
  * @brief Read an object range asynchronously into caller-owned memory.
  *
@@ -112,17 +126,7 @@ awsS3Client::getObjectAsync(std::string_view key,
                             size_t data_len,
                             size_t offset,
                             get_object_callback_t callback) {
-    auto preallocated_stream_buf = Aws::MakeShared<Aws::Utils::Stream::PreallocatedStreamBuf>(
-        "GetObjectStreamBuf", reinterpret_cast<unsigned char *>(data_ptr), data_len);
-    auto stream_factory = Aws::MakeShared<Aws::IOStreamFactory>(
-        "GetObjectStreamFactory",
-        // Create a stream over the retained destination-buffer view.
-        // The SDK owns the stream and releases it through Aws::Delete.
-        [preallocated_stream_buf]() -> Aws::IOStream * {
-            return Aws::New<Aws::IOStream>("GetObjectResponseStream",
-                                           preallocated_stream_buf.get());
-        });
-
+    auto stream_factory = makeGetObjectStreamFactory(data_ptr, data_len);
     Aws::S3::Model::GetObjectRequest request;
     request.WithBucket(bucketName_)
         .WithKey(Aws::String(key))
