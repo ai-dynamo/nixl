@@ -443,7 +443,7 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
     // Initialize output parameter
     submitted_count_out = 0;
 
-    if (selected_rails.empty()) {
+    if (selected_rails.empty() || remote_selected_endpoints.empty()) {
         NIXL_ERROR << "No rails selected for transfer";
         return NIXL_ERR_INVALID_PARAM;
     }
@@ -579,15 +579,22 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
                    << transfer_size << " bytes, XFER_ID=" << req->xfer_id;
 
     } else {
-        // Striping: distribute across multiple rails (no FI_MORE for striped transfers)
+        // Striping: distribute across all selected local rails (no FI_MORE for striped transfers).
+        // Rotate the remote starting endpoint across transfers and descriptors so asymmetric L < R
+        // (and non-multiple L, R) spreads chunks evenly over all R remote endpoints without
+        // increasing the per-descriptor post count.
         const uint64_t fi_flags = cq_data_flag;
-        size_t num_rails = selected_rails.size();
+        const size_t num_rails = selected_rails.size();
+        const size_t num_remote = remote_selected_endpoints.size();
+        const size_t desc_step = (base_offset % num_remote) +
+            (desc_idx > 0 ? static_cast<size_t>(desc_idx) % num_remote : 0);
+        const size_t remote_start =
+            ((desc_step % num_remote) * (num_rails % num_remote)) % num_remote;
         size_t chunk_size = transfer_size / num_rails;
         size_t remainder = transfer_size % num_rails;
         for (size_t i = 0; i < num_rails; ++i) {
             const size_t rail_id = selected_rails[i];
-            const size_t remote_ep_id =
-                remote_selected_endpoints[i % remote_selected_endpoints.size()];
+            const size_t remote_ep_id = remote_selected_endpoints[(remote_start + i) % num_remote];
             NIXL_DEBUG << "rail " << rail_id << ", remote_ep_id=" << remote_ep_id;
             size_t current_chunk_size = chunk_size + (i == num_rails - 1 ? remainder : 0);
             if (current_chunk_size == 0) {
