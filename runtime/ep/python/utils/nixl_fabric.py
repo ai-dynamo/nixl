@@ -10,6 +10,8 @@ from pathlib import Path
 
 # Public NVML constant
 _NVML_GPU_FABRIC_STATE_COMPLETED = 3
+# Fixed marker of `emulated_fabric_record` records
+_EMULATED_CLUSTER_UUID = "emulated"
 
 
 def _gpu_uuid(value):
@@ -54,11 +56,8 @@ def _validate_fabric_record(record):
         )
 
 
-def inspect_fabric_device():
-    """Inspect the current CUDA device: its UUID, the host's boot id, its NVLink P2P peers (NVML) and, when enrolled,
-    its fabric clique. Without the NVML fabric API a domain spanning hosts is seen as per-host domains.
-    """
-    import pynvml
+def _device_identity():
+    """The current CUDA device's index and UUID, and the host's boot id."""
     import torch
 
     device_idx = torch.cuda.current_device()
@@ -67,6 +66,16 @@ def inspect_fabric_device():
     host_id = str(
         uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip())
     )
+    return device_idx, device_uuid, host_id
+
+
+def inspect_fabric_device():
+    """Inspect the current CUDA device: its UUID, the host's boot id, its NVLink P2P peers (NVML) and, when enrolled,
+    its fabric clique. Without the NVML fabric API a domain spanning hosts is seen as per-host domains.
+    """
+    import pynvml
+
+    device_idx, device_uuid, host_id = _device_identity()
     pynvml.nvmlInit()
     try:
         handle = pynvml.nvmlDeviceGetHandleByUUID(device_uuid)
@@ -112,9 +121,36 @@ def inspect_fabric_device():
         pynvml.nvmlShutdown()
 
 
+def emulated_fabric_record(domain):
+    """The current CUDA device's record in emulated NVLink domain `domain`, for testing on one node."""
+    _, device_uuid, host_id = _device_identity()
+    return dict(
+        gpu_uuid=device_uuid,
+        host_id=host_id,
+        nvlink_peers=[],
+        fabric=dict(
+            cluster_uuid=_EMULATED_CLUSTER_UUID,
+            clique_id=domain,
+            state=_NVML_GPU_FABRIC_STATE_COMPLETED,
+            status=0,
+            handle_supported=True,
+        ),
+    )
+
+
+def _is_emulated(record):
+    return (
+        record["fabric"] is not None
+        and record["fabric"]["cluster_uuid"] == _EMULATED_CLUSTER_UUID
+    )
+
+
 def _fabric_links(records):
     if not records:
         raise ValueError("No GPU records supplied for topology discovery")
+    kinds = {_is_emulated(r) for r in records.values() if not r.get("error")}
+    if len(kinds) > 1:
+        raise ValueError("Emulated and physical NVLink domains cannot be mixed")
     identities = set()
     for rank, record in records.items():
         if record.get("error"):
