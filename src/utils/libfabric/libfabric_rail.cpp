@@ -217,9 +217,12 @@ ControlRequestPool::createBufferChunk(size_t chunk_size, BufferChunk &chunk) {
 
     chunk.size = chunk_size;
 
-    // Register buffer chunk with libfabric
-    int ret =
-        fi_mr_reg(domain_, chunk.buffer, chunk_size, FI_SEND | FI_RECV, 0, 0, 0, &chunk.mr, NULL);
+    // Register buffer chunk with libfabric.
+    // Without FI_MR_PROV_KEY, tcp refuses a second registration under the same key.
+    // The buffer address is unique per chunk, and the other providers ignore it.
+    const uint64_t requested_key = reinterpret_cast<uint64_t>(chunk.buffer);
+    int ret = fi_mr_reg(
+        domain_, chunk.buffer, chunk_size, FI_SEND | FI_RECV, 0, requested_key, 0, &chunk.mr, NULL);
     if (ret) {
         NIXL_ERROR << "CreateBufferChunk on Rail " << rail_id_
                    << " fi_mr_reg failed for buffer chunk: " << fi_strerror(-ret)

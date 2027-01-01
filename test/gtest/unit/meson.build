@@ -60,6 +60,11 @@ unit_test_deps += [cute_unit_test_dep]
 subdir('util')
 unit_test_deps += [util_unit_test_dep]
 
+if is_variable('libfabric_utils_lib')
+    subdir('libfabric')
+    unit_test_deps += [libfabric_unit_test_dep]
+endif
+
 if nixl_trace_enabled
     subdir('tracing')
     unit_test_deps += [tracing_unit_test_dep]
