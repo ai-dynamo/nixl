@@ -318,9 +318,9 @@ which should print:
 You can also run a complete Python example to test the installation:
 
 ```
-python3 examples/python/expanded_two_peers.py --mode=target --use_cuda=true --ip=127.0.0.1 --port=4242 &
+python3 examples/python/expanded_two_peers.py --mode=target --use_cuda --ip=127.0.0.1 --port=4242 &
 sleep 5
-python3 examples/python/expanded_two_peers.py --mode=initiator --use_cuda=true --ip=127.0.0.1 --port=4242
+python3 examples/python/expanded_two_peers.py --mode=initiator --use_cuda --ip=127.0.0.1 --port=4242
 ```
 
 For more Python examples, see [examples/python/](examples/python/).
