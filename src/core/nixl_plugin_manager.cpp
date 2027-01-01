@@ -811,6 +811,9 @@ void nixlPluginManager::registerBuiltinPlugins() {
 #ifdef STATIC_PLUGIN_TCPXO
     NIXL_REGISTER_STATIC_PLUGIN(Backend, TCPXO)
 #endif
+#ifdef STATIC_PLUGIN_LIBBLKIO
+    NIXL_REGISTER_STATIC_PLUGIN(Backend, LIBBLKIO)
+#endif
 
     NIXL_REGISTER_STATIC_PLUGIN(Telemetry, BUFFER)
     NIXL_REGISTER_STATIC_PLUGIN(Telemetry, NOP)
