@@ -453,10 +453,8 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
     const uint64_t imm_data =
         cq_data ? NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id) : 0;
 
-    // Determine striping strategy across both local and remote selections so asymmetric transfers
-    // with fewer local than remote rails (L < R) still spread across all R remote rails.
-    const size_t num_stripes = std::max(selected_rails.size(), remote_selected_endpoints.size());
-    bool use_striping = usesStriping(transfer_size, num_stripes);
+    // Determine striping strategy
+    bool use_striping = usesStriping(transfer_size, selected_rails.size());
     NIXL_DEBUG << "use_striping=" << use_striping;
     if (!use_striping) {
         // WRITE: group NIXL_LIBFABRIC_FI_MORE_BATCH_SIZE consecutive descriptors on one rail
@@ -581,16 +579,24 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
                    << transfer_size << " bytes, XFER_ID=" << req->xfer_id;
 
     } else {
-        // Striping: distribute across multiple rails (no FI_MORE for striped transfers)
+        // Striping: distribute across all selected local rails (no FI_MORE for striped transfers).
+        // Rotate the remote starting endpoint across transfers and descriptors so asymmetric L < R
+        // (and non-multiple L, R) spreads chunks evenly over all R remote endpoints without
+        // increasing the per-descriptor post count.
         const uint64_t fi_flags = cq_data_flag;
-        size_t chunk_size = transfer_size / num_stripes;
-        size_t remainder = transfer_size % num_stripes;
-        for (size_t i = 0; i < num_stripes; ++i) {
-            const size_t rail_id = selected_rails[i % selected_rails.size()];
-            const size_t remote_ep_id =
-                remote_selected_endpoints[i % remote_selected_endpoints.size()];
+        const size_t num_rails = selected_rails.size();
+        const size_t num_remote = remote_selected_endpoints.size();
+        const size_t desc_step = (base_offset % num_remote) +
+            (desc_idx > 0 ? static_cast<size_t>(desc_idx) % num_remote : 0);
+        const size_t remote_start =
+            ((desc_step % num_remote) * (num_rails % num_remote)) % num_remote;
+        size_t chunk_size = transfer_size / num_rails;
+        size_t remainder = transfer_size % num_rails;
+        for (size_t i = 0; i < num_rails; ++i) {
+            const size_t rail_id = selected_rails[i];
+            const size_t remote_ep_id = remote_selected_endpoints[(remote_start + i) % num_remote];
             NIXL_DEBUG << "rail " << rail_id << ", remote_ep_id=" << remote_ep_id;
-            size_t current_chunk_size = chunk_size + (i == num_stripes - 1 ? remainder : 0);
+            size_t current_chunk_size = chunk_size + (i == num_rails - 1 ? remainder : 0);
             if (current_chunk_size == 0) {
                 break;
             }

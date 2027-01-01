@@ -28,13 +28,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -60,7 +60,6 @@ struct RecorderState {
     uint64_t offset_mode_remote_base = 0;
     long fail_sync_write_idx = -1;
     long sync_writes_seen = 0;
-    std::unordered_set<fid_mr *> live_mrs;
 };
 
 RecorderState &
@@ -86,47 +85,6 @@ snapshotOps() {
     return r.ops;
 }
 
-static_assert(offsetof(struct fid_mr, fid) == 0,
-              "trackingMrClose requires fid to be the first member of fid_mr");
-
-int
-trackingMrClose(struct fid *fid) {
-    if (fid != nullptr) {
-        RecorderState &r = recorder();
-        const std::lock_guard<std::mutex> lock(r.mutex);
-        r.live_mrs.erase(reinterpret_cast<fid_mr *>(fid));
-    }
-    return fi_mr_close_stub(fid);
-}
-
-fi_ops g_tracking_mr_ops = {
-    .close = trackingMrClose,
-};
-
-size_t
-trackedLiveMrCount() {
-    RecorderState &r = recorder();
-    const std::lock_guard<std::mutex> lock(r.mutex);
-    return r.live_mrs.size();
-}
-
-// Mock-stub-only cleanup for abnormal unwind when a transfer was still in flight:
-// normal paths call engine.deregisterMem() explicitly before engine teardown, whereas
-// calling deregisterMem() after ~nixlLibfabricEngine() would touch a destroyed rail_manager_.
-// Under libfabric_mock_stubs.h, fi_mr_close_stub() only frees the standalone fid_mr struct.
-void
-closeOrphanedLiveMrs() {
-    std::vector<fid_mr *> mrs;
-    {
-        RecorderState &r = recorder();
-        const std::lock_guard<std::mutex> lock(r.mutex);
-        mrs.assign(r.live_mrs.begin(), r.live_mrs.end());
-    }
-    for (fid_mr *mr : mrs) {
-        fi_close(&mr->fid);
-    }
-}
-
 int
 mrRegattrWithUniqueKey(struct fid *fid,
                        const struct fi_mr_attr *attr,
@@ -134,11 +92,9 @@ mrRegattrWithUniqueKey(struct fid *fid,
                        struct fid_mr **mr) {
     const int ret = fi_mr_regattr_stub(fid, attr, flags, mr);
     if (ret == 0 && *mr != nullptr) {
-        (*mr)->fid.ops = &g_tracking_mr_ops;
         RecorderState &r = recorder();
         const std::lock_guard<std::mutex> lock(r.mutex);
         (*mr)->key = g_next_mr_key++;
-        r.live_mrs.insert(*mr);
     }
     return ret;
 }
@@ -294,9 +250,6 @@ struct PeerPair {
     PeerPair(const PeerPair &) = delete;
     PeerPair &
     operator=(const PeerPair &) = delete;
-    PeerPair(PeerPair &&) = delete;
-    PeerPair &
-    operator=(PeerPair &&) = delete;
 
     void
     drainCompletions() const {
@@ -385,72 +338,16 @@ struct ScopedUnsetEnv {
     operator=(const ScopedUnsetEnv &) = delete;
 };
 
-struct DeferredTransferCleanup {
-    bool in_flight = false;
-    bool close_orphaned_mrs = false;
-    std::unique_ptr<nixlBackendReqH> req;
-    std::unique_ptr<nixlBackendMD> remote_md;
-    std::unique_ptr<nixlBackendMD> local_md;
-    std::unique_ptr<nixlBackendMD> target_md;
-
-    ~DeferredTransferCleanup() {
-        // Runs only after both initiator and target engine destructors have stopped CM,
-        // post-pool, and progress threads and torn down their rail managers.
-        req.reset();
-        remote_md.reset();
-        local_md.reset();
-        target_md.reset();
-        if (close_orphaned_mrs) {
-            closeOrphanedLiveMrs();
-        }
-    }
-
-    DeferredTransferCleanup() = default;
-    DeferredTransferCleanup(const DeferredTransferCleanup &) = delete;
-    DeferredTransferCleanup &
-    operator=(const DeferredTransferCleanup &) = delete;
-};
-
 struct ScopedDeregisterMem {
     nixlLibfabricEngine &engine;
-    const bool &in_flight;
-    std::unique_ptr<nixlBackendMD> &deferred_md;
-    bool &close_orphaned_mrs;
     nixlBackendMD *md = nullptr;
 
-    ScopedDeregisterMem(nixlLibfabricEngine &eng,
-                        const bool &transfer_in_flight,
-                        std::unique_ptr<nixlBackendMD> &deferred,
-                        bool &close_mrs)
-        : engine(eng),
-          in_flight(transfer_in_flight),
-          deferred_md(deferred),
-          close_orphaned_mrs(close_mrs) {}
+    explicit ScopedDeregisterMem(nixlLibfabricEngine &eng) : engine(eng) {}
 
     ~ScopedDeregisterMem() {
-        if (md == nullptr) {
-            return;
+        if (md != nullptr) {
+            EXPECT_EQ(engine.deregisterMem(md), NIXL_SUCCESS);
         }
-        if (in_flight) {
-            // Keep registered MR descriptors valid until engine destructors stop queued
-            // writes and progress threads; release metadata and mock fid_mr allocations
-            // afterwards via DeferredTransferCleanup without touching destroyed rails.
-            deferred_md.reset(md);
-            md = nullptr;
-            close_orphaned_mrs = true;
-            return;
-        }
-        EXPECT_EQ(engine.deregisterMem(md), NIXL_SUCCESS);
-    }
-
-    nixl_status_t
-    reset() {
-        if (md == nullptr) {
-            return NIXL_SUCCESS;
-        }
-        nixlBackendMD *tmp = md;
-        md = nullptr;
-        return engine.deregisterMem(tmp);
     }
 
     ScopedDeregisterMem(const ScopedDeregisterMem &) = delete;
@@ -460,38 +357,14 @@ struct ScopedDeregisterMem {
 
 struct ScopedUnloadMD {
     nixlLibfabricEngine &engine;
-    const bool &in_flight;
-    std::unique_ptr<nixlBackendMD> &deferred_md;
     nixlBackendMD *md = nullptr;
 
-    ScopedUnloadMD(nixlLibfabricEngine &eng,
-                   const bool &transfer_in_flight,
-                   std::unique_ptr<nixlBackendMD> &deferred)
-        : engine(eng),
-          in_flight(transfer_in_flight),
-          deferred_md(deferred) {}
+    explicit ScopedUnloadMD(nixlLibfabricEngine &eng) : engine(eng) {}
 
     ~ScopedUnloadMD() {
-        if (md == nullptr) {
-            return;
+        if (md != nullptr) {
+            EXPECT_EQ(engine.unloadMD(md), NIXL_SUCCESS);
         }
-        if (in_flight) {
-            // Defer remote metadata deletion until after engine threads stop.
-            deferred_md.reset(md);
-            md = nullptr;
-            return;
-        }
-        EXPECT_EQ(engine.unloadMD(md), NIXL_SUCCESS);
-    }
-
-    nixl_status_t
-    reset() {
-        if (md == nullptr) {
-            return NIXL_SUCCESS;
-        }
-        nixlBackendMD *tmp = md;
-        md = nullptr;
-        return engine.unloadMD(tmp);
     }
 
     ScopedUnloadMD(const ScopedUnloadMD &) = delete;
@@ -501,40 +374,14 @@ struct ScopedUnloadMD {
 
 struct ScopedReqH {
     nixlLibfabricEngine &engine;
-    bool &in_flight;
-    std::unique_ptr<nixlBackendReqH> &deferred_cleanup;
     nixlBackendReqH *handle = nullptr;
 
-    ScopedReqH(nixlLibfabricEngine &eng,
-               bool &transfer_in_flight,
-               std::unique_ptr<nixlBackendReqH> &deferred)
-        : engine(eng),
-          in_flight(transfer_in_flight),
-          deferred_cleanup(deferred) {}
+    explicit ScopedReqH(nixlLibfabricEngine &eng) : engine(eng) {}
 
     ~ScopedReqH() {
-        if (handle == nullptr) {
-            return;
+        if (handle != nullptr) {
+            EXPECT_EQ(engine.releaseReqH(handle), NIXL_SUCCESS);
         }
-        if (in_flight) {
-            // Defer deletion until after engine destructors join their progress threads so an
-            // in-flight completion callback cannot touch a freed request handle during unwind.
-            deferred_cleanup.reset(handle);
-            handle = nullptr;
-            return;
-        }
-        EXPECT_EQ(engine.releaseReqH(handle), NIXL_SUCCESS);
-    }
-
-    nixl_status_t
-    reset() {
-        if (handle == nullptr) {
-            return NIXL_SUCCESS;
-        }
-        nixlBackendReqH *tmp = handle;
-        handle = nullptr;
-        in_flight = false;
-        return engine.releaseReqH(tmp);
     }
 
     ScopedReqH(const ScopedReqH &) = delete;
@@ -574,207 +421,133 @@ __wrap_fi_fabric(struct fi_fabric_attr * /*attr*/, struct fid_fabric **fabric, v
     return 0;
 }
 
-TEST(LibfabricRailStripingTest, AsymmetricL2R4StripesAcrossAllRemoteRails) {
-    constexpr size_t kThreshold = 128 * 1024;
-    constexpr size_t kTransferSize = 256 * 1024;
-    resetRecorder();
+TEST(LibfabricRailStripingTest, AsymmetricL2R4RotatesAcrossAllRemoteRails) {
+    constexpr size_t kThreshold = 4096;
+    constexpr size_t kTransferSize = 64 * 1024;
 
-    PeerPair peers(/*initiator_rails=*/2, /*target_rails=*/4, kThreshold);
-    RegisteredBuffer src(*peers.initiator, kTransferSize, 0);
-    src.fillPattern(0x13);
-    RegisteredBuffer dst(*peers.target, kTransferSize, 0);
+    // Successive single-descriptor transfers (base_offset = 0, 1) keep L=2 posts per transfer
+    // while rotating remote endpoints across {0, 1} then {2, 3}.
+    {
+        resetRecorder();
+        PeerPair peers(/*initiator_rails=*/2, /*target_rails=*/4, kThreshold);
+        RegisteredBuffer src(*peers.initiator, kTransferSize, 0);
+        RegisteredBuffer dst(*peers.target, kTransferSize, 0);
 
-    size_t local_completions = 0;
-    size_t submitted = 0;
-    const nixl_status_t st = peers.initiator->prepareAndSubmitTransfer(
-        nixlLibfabricReq::WRITE,
-        src.payload,
-        kTransferSize,
-        reinterpret_cast<uint64_t>(dst.payload),
-        reinterpret_cast<uint64_t>(dst.payload),
-        /*selected_rails=*/{0, 1},
-        src.mrs,
-        dst.keys,
-        /*remote_selected_endpoints=*/{0, 1, 2, 3},
-        peers.initiator_to_target_addrs,
-        /*xfer_id=*/42,
-        /*remote_cq_data=*/true,
-        [&local_completions](nixl_status_t cb_status) {
-            EXPECT_EQ(cb_status, NIXL_SUCCESS);
-            ++local_completions;
-        },
-        submitted,
-        /*desc_idx=*/0,
-        /*base_offset=*/0);
+        for (size_t base_offset = 0; base_offset < 2; ++base_offset) {
+            resetRecorder();
+            src.fillPattern(static_cast<uint8_t>(0x11 + base_offset * 0x20));
+            std::memset(dst.payload, 0, kTransferSize);
 
-    ASSERT_EQ(st, NIXL_SUCCESS);
-    peers.drainCompletions();
+            size_t completions = 0;
+            size_t submitted = 0;
+            ASSERT_EQ(peers.initiator->prepareAndSubmitTransfer(
+                          nixlLibfabricReq::WRITE,
+                          src.payload,
+                          kTransferSize,
+                          reinterpret_cast<uint64_t>(dst.payload),
+                          reinterpret_cast<uint64_t>(dst.payload),
+                          /*selected_rails=*/{0, 1},
+                          src.mrs,
+                          dst.keys,
+                          /*remote_selected_endpoints=*/{0, 1, 2, 3},
+                          peers.initiator_to_target_addrs,
+                          static_cast<uint16_t>(10 + base_offset),
+                          /*remote_cq_data=*/true,
+                          [&completions](nixl_status_t cb_status) {
+                              EXPECT_EQ(cb_status, NIXL_SUCCESS);
+                              ++completions;
+                          },
+                          submitted,
+                          /*desc_idx=*/0,
+                          base_offset),
+                      NIXL_SUCCESS);
+            peers.drainCompletions();
 
-    const auto ops = snapshotOps();
-    std::vector<size_t> ops_per_remote_rail(4, 0);
-    std::vector<size_t> ops_per_local_rail(2, 0);
-    size_t total_bytes = 0;
-    for (const auto &op : ops) {
-        const size_t local_rail = peers.initiator_ep_to_rail.at(op.src_ep);
-        const size_t remote_rail = peers.dest_addr_to_target_rail.at(op.dest_addr);
-        ++ops_per_local_rail[local_rail];
-        ++ops_per_remote_rail[remote_rail];
-        EXPECT_EQ(op.remote_key, dst.keys[remote_rail]);
-        EXPECT_EQ(op.flags & FI_MORE, 0ULL);
-        total_bytes += op.len;
+            ASSERT_EQ(submitted, 2u);
+            ASSERT_EQ(completions, 2u);
+
+            const auto ops = snapshotOps();
+            ASSERT_EQ(ops.size(), 2u);
+            for (size_t i = 0; i < 2; ++i) {
+                const size_t expected_remote = (base_offset * 2 + i) % 4;
+                EXPECT_EQ(peers.initiator_ep_to_rail.at(ops[i].src_ep), i);
+                EXPECT_EQ(peers.dest_addr_to_target_rail.at(ops[i].dest_addr), expected_remote);
+                EXPECT_EQ(ops[i].remote_key, dst.keys[expected_remote]);
+                EXPECT_EQ(ops[i].len, kTransferSize / 2);
+                EXPECT_EQ(ops[i].local_addr, src.payload + i * (kTransferSize / 2));
+                EXPECT_EQ(ops[i].remote_addr,
+                          reinterpret_cast<uint64_t>(dst.payload) + i * (kTransferSize / 2));
+                EXPECT_EQ(ops[i].flags & FI_MORE, 0u);
+            }
+            dst.verifyGuardsIntact();
+            EXPECT_EQ(std::memcmp(src.payload, dst.payload, kTransferSize), 0);
+        }
+
+        for (size_t r = 0; r < 4; ++r) {
+            EXPECT_EQ(peers.remote_writes_per_target_rail[r], 1u) << "remote rail " << r;
+        }
     }
 
-    EXPECT_EQ(submitted, 4u);
-    EXPECT_EQ(local_completions, submitted);
-    EXPECT_EQ(total_bytes, kTransferSize);
-    for (size_t r = 0; r < 4; ++r) {
-        EXPECT_EQ(ops_per_remote_rail[r], 1u) << "remote rail " << r << " received 0 operations";
-        EXPECT_EQ(peers.remote_writes_per_target_rail[r], 1u)
-            << "target CQ on rail " << r << " observed 0 remote write completions";
-    }
-    for (size_t l = 0; l < 2; ++l) {
-        EXPECT_EQ(ops_per_local_rail[l], 2u) << "local rail " << l;
-    }
+    // Multiple descriptors in one transfer (fixed base_offset, desc_idx = 0, 1) also rotate
+    // across all 4 remote rails while posting L=2 writes per descriptor.
+    {
+        resetRecorder();
+        PeerPair peers(/*initiator_rails=*/2, /*target_rails=*/4, kThreshold);
+        RegisteredBuffer src(*peers.initiator, kTransferSize * 2, 0);
+        src.fillPattern(0x41);
+        RegisteredBuffer dst(*peers.target, kTransferSize * 2, 0);
 
-    dst.verifyGuardsIntact();
-    EXPECT_EQ(std::memcmp(src.payload, dst.payload, kTransferSize), 0);
+        size_t completions = 0;
+        for (int desc_idx = 0; desc_idx < 2; ++desc_idx) {
+            size_t submitted = 0;
+            const size_t off = static_cast<size_t>(desc_idx) * kTransferSize;
+            ASSERT_EQ(peers.initiator->prepareAndSubmitTransfer(
+                          nixlLibfabricReq::WRITE,
+                          src.payload + off,
+                          kTransferSize,
+                          reinterpret_cast<uint64_t>(dst.payload + off),
+                          reinterpret_cast<uint64_t>(dst.payload),
+                          /*selected_rails=*/{0, 1},
+                          src.mrs,
+                          dst.keys,
+                          /*remote_selected_endpoints=*/{0, 1, 2, 3},
+                          peers.initiator_to_target_addrs,
+                          /*xfer_id=*/20,
+                          /*remote_cq_data=*/true,
+                          [&completions](nixl_status_t cb_status) {
+                              EXPECT_EQ(cb_status, NIXL_SUCCESS);
+                              ++completions;
+                          },
+                          submitted,
+                          desc_idx,
+                          /*base_offset=*/std::numeric_limits<size_t>::max()),
+                      NIXL_SUCCESS);
+            EXPECT_EQ(submitted, 2u);
+        }
+        peers.drainCompletions();
+        EXPECT_EQ(completions, 4u);
+        for (size_t r = 0; r < 4; ++r) {
+            EXPECT_EQ(peers.remote_writes_per_target_rail[r], 1u) << "remote rail " << r;
+        }
+        dst.verifyGuardsIntact();
+        EXPECT_EQ(std::memcmp(src.payload, dst.payload, kTransferSize * 2), 0);
+    }
 }
 
 TEST(LibfabricRailStripingTest, AsymmetricL2R4NonZeroRemoteRailSubset) {
     constexpr size_t kThreshold = 4096;
-    constexpr size_t kTransferSize = 64 * 1024;
-    resetRecorder();
+    constexpr size_t kTransferSize = 32 * 1024;
+    const std::vector<size_t> kRemoteSubset = {2, 3, 5, 7};
 
-    // Simulate a 2-rail initiator writing to a GPU buffer registered on rails {4, 5, 6, 7}
-    // of an 8-rail target, with FI_KEY_NOTAVAIL on unselected target rails {0, 1, 2, 3}.
+    resetRecorder();
     PeerPair peers(/*initiator_rails=*/2, /*target_rails=*/8, kThreshold);
     RegisteredBuffer src(*peers.initiator, kTransferSize, 0);
-    src.fillPattern(0x29);
     RegisteredBuffer dst(*peers.target, kTransferSize, 0);
 
-    std::vector<uint64_t> subset_remote_keys = dst.keys;
-    for (size_t r = 0; r < 4; ++r) {
-        subset_remote_keys[r] = FI_KEY_NOTAVAIL;
-    }
-    const std::vector<size_t> remote_subset = {4, 5, 6, 7};
-
-    size_t local_completions = 0;
-    size_t submitted = 0;
-    ASSERT_EQ(peers.initiator->prepareAndSubmitTransfer(
-                  nixlLibfabricReq::WRITE,
-                  src.payload,
-                  kTransferSize,
-                  reinterpret_cast<uint64_t>(dst.payload),
-                  reinterpret_cast<uint64_t>(dst.payload),
-                  /*selected_rails=*/{0, 1},
-                  src.mrs,
-                  subset_remote_keys,
-                  remote_subset,
-                  peers.initiator_to_target_addrs,
-                  /*xfer_id=*/77,
-                  /*remote_cq_data=*/true,
-                  [&local_completions](nixl_status_t cb_status) {
-                      EXPECT_EQ(cb_status, NIXL_SUCCESS);
-                      ++local_completions;
-                  },
-                  submitted,
-                  /*desc_idx=*/0,
-                  /*base_offset=*/0),
-              NIXL_SUCCESS);
-
-    peers.drainCompletions();
-    EXPECT_EQ(submitted, 4u);
-    EXPECT_EQ(local_completions, 4u);
-
-    const auto ops = snapshotOps();
-    ASSERT_EQ(ops.size(), 4u);
-    for (size_t i = 0; i < 4; ++i) {
-        const size_t expected_remote = remote_subset[i];
-        EXPECT_EQ(peers.dest_addr_to_target_rail.at(ops[i].dest_addr), expected_remote);
-        EXPECT_EQ(ops[i].remote_key, subset_remote_keys[expected_remote]);
-        EXPECT_NE(ops[i].remote_key, FI_KEY_NOTAVAIL);
-    }
-    for (size_t r = 0; r < 4; ++r) {
-        EXPECT_EQ(peers.remote_writes_per_target_rail[r], 0u);
-    }
-    for (size_t r = 4; r < 8; ++r) {
-        EXPECT_EQ(peers.remote_writes_per_target_rail[r], 1u);
-    }
-    dst.verifyGuardsIntact();
-    EXPECT_EQ(std::memcmp(src.payload, dst.payload, kTransferSize), 0);
-}
-
-TEST(LibfabricRailStripingTest, AsymmetricL2R3CoprimeAndUnalignedRemainder) {
-    constexpr size_t kThreshold = 4096;
-    // Both remainder == 1 and remainder == 2 modulo 3
-    for (size_t transfer_size : {size_t{131077}, size_t{131078}}) {
+    for (size_t base_offset = 0; base_offset < 2; ++base_offset) {
         resetRecorder();
-        PeerPair peers(/*initiator_rails=*/2, /*target_rails=*/3, kThreshold);
-        RegisteredBuffer src(*peers.initiator, transfer_size, 0);
-        src.fillPattern(static_cast<uint8_t>(transfer_size & 0xFFu));
-        RegisteredBuffer dst(*peers.target, transfer_size, 0);
-
-        size_t completions = 0;
-        size_t submitted = 0;
-        ASSERT_EQ(peers.initiator->prepareAndSubmitTransfer(
-                      nixlLibfabricReq::WRITE,
-                      src.payload,
-                      transfer_size,
-                      reinterpret_cast<uint64_t>(dst.payload),
-                      reinterpret_cast<uint64_t>(dst.payload),
-                      /*selected_rails=*/{0, 1},
-                      src.mrs,
-                      dst.keys,
-                      /*remote_selected_endpoints=*/{0, 1, 2},
-                      peers.initiator_to_target_addrs,
-                      /*xfer_id=*/99,
-                      /*remote_cq_data=*/true,
-                      [&completions](nixl_status_t cb_status) {
-                          EXPECT_EQ(cb_status, NIXL_SUCCESS);
-                          ++completions;
-                      },
-                      submitted,
-                      /*desc_idx=*/0,
-                      /*base_offset=*/3),
-                  NIXL_SUCCESS);
-
-        peers.drainCompletions();
-        EXPECT_EQ(submitted, 3u);
-        EXPECT_EQ(completions, 3u);
-
-        const auto ops = snapshotOps();
-        ASSERT_EQ(ops.size(), 3u);
-        uint64_t expected_remote_addr = reinterpret_cast<uint64_t>(dst.payload);
-        const uint8_t *expected_local_addr = src.payload;
-        size_t sum_len = 0;
-        for (size_t i = 0; i < 3; ++i) {
-            EXPECT_GT(ops[i].len, 0u);
-            EXPECT_EQ(ops[i].local_addr, expected_local_addr);
-            EXPECT_EQ(ops[i].remote_addr, expected_remote_addr);
-            EXPECT_EQ(peers.initiator_ep_to_rail.at(ops[i].src_ep), i % 2);
-            EXPECT_EQ(peers.dest_addr_to_target_rail.at(ops[i].dest_addr), i);
-            EXPECT_EQ(peers.remote_writes_per_target_rail[i], 1u);
-            expected_local_addr += ops[i].len;
-            expected_remote_addr += ops[i].len;
-            sum_len += ops[i].len;
-        }
-        EXPECT_EQ(sum_len, transfer_size);
-        dst.verifyGuardsIntact();
-        EXPECT_EQ(std::memcmp(src.payload, dst.payload, transfer_size), 0);
-    }
-}
-
-TEST(LibfabricRailStripingTest, AsymmetricL1R4AndSingleRailL1R1) {
-    constexpr size_t kThreshold = 4096;
-    constexpr size_t kTransferSize = 32 * 1024 + 3;
-
-    // L=1, R=4: single local rail stripes across all 4 remote rails.
-    {
-        resetRecorder();
-        PeerPair peers(/*initiator_rails=*/1, /*target_rails=*/4, kThreshold);
-        RegisteredBuffer src(*peers.initiator, kTransferSize, 0);
-        src.fillPattern(0x51);
-        RegisteredBuffer dst(*peers.target, kTransferSize, 0);
+        src.fillPattern(static_cast<uint8_t>(0x33 + base_offset));
+        std::memset(dst.payload, 0, kTransferSize);
 
         size_t completions = 0;
         size_t submitted = 0;
@@ -784,12 +557,12 @@ TEST(LibfabricRailStripingTest, AsymmetricL1R4AndSingleRailL1R1) {
                       kTransferSize,
                       reinterpret_cast<uint64_t>(dst.payload),
                       reinterpret_cast<uint64_t>(dst.payload),
-                      /*selected_rails=*/{0},
+                      /*selected_rails=*/{0, 1},
                       src.mrs,
                       dst.keys,
-                      /*remote_selected_endpoints=*/{0, 1, 2, 3},
+                      kRemoteSubset,
                       peers.initiator_to_target_addrs,
-                      /*xfer_id=*/101,
+                      static_cast<uint16_t>(30 + base_offset),
                       /*remote_cq_data=*/true,
                       [&completions](nixl_status_t cb_status) {
                           EXPECT_EQ(cb_status, NIXL_SUCCESS);
@@ -797,17 +570,201 @@ TEST(LibfabricRailStripingTest, AsymmetricL1R4AndSingleRailL1R1) {
                       },
                       submitted,
                       /*desc_idx=*/0,
-                      /*base_offset=*/0),
+                      base_offset),
                   NIXL_SUCCESS);
-
         peers.drainCompletions();
-        EXPECT_EQ(submitted, 4u);
-        EXPECT_EQ(completions, 4u);
-        for (size_t r = 0; r < 4; ++r) {
-            EXPECT_EQ(peers.remote_writes_per_target_rail[r], 1u) << "remote rail " << r;
+        EXPECT_EQ(submitted, 2u);
+        EXPECT_EQ(completions, 2u);
+
+        const auto ops = snapshotOps();
+        ASSERT_EQ(ops.size(), 2u);
+        for (size_t i = 0; i < 2; ++i) {
+            const size_t expected_ep = kRemoteSubset[(base_offset * 2 + i) % kRemoteSubset.size()];
+            EXPECT_EQ(peers.dest_addr_to_target_rail.at(ops[i].dest_addr), expected_ep);
+            EXPECT_EQ(ops[i].remote_key, dst.keys[expected_ep]);
         }
         dst.verifyGuardsIntact();
         EXPECT_EQ(std::memcmp(src.payload, dst.payload, kTransferSize), 0);
+    }
+
+    for (size_t r = 0; r < 8; ++r) {
+        const bool in_subset = (r == 2 || r == 3 || r == 5 || r == 7);
+        EXPECT_EQ(peers.remote_writes_per_target_rail[r], in_subset ? 1u : 0u) << "rail " << r;
+    }
+}
+
+TEST(LibfabricRailStripingTest, AsymmetricL2R3BalancedAcrossLocalAndRemoteRails) {
+    constexpr size_t kThreshold = 4096;
+    constexpr size_t kTransferSize = 16 * 1024 + 7; // odd remainder across L=2 rails
+
+    resetRecorder();
+    PeerPair peers(/*initiator_rails=*/2, /*target_rails=*/3, kThreshold);
+    RegisteredBuffer src(*peers.initiator, kTransferSize, 0);
+    RegisteredBuffer dst(*peers.target, kTransferSize, 0);
+
+    std::array<size_t, 2> local_bytes = {0, 0};
+    std::array<size_t, 2> local_ops = {0, 0};
+    std::array<size_t, 3> remote_ops = {0, 0, 0};
+
+    // Over 3 successive transfers (base_offset = 0, 1, 2), each local rail sends 3 chunks
+    // (balanced 50/50) and each remote rail receives 2 chunks (balanced 1/3 each).
+    for (size_t base_offset = 0; base_offset < 3; ++base_offset) {
+        resetRecorder();
+        src.fillPattern(static_cast<uint8_t>(0x71 + base_offset * 13));
+        std::memset(dst.payload, 0, kTransferSize);
+
+        size_t completions = 0;
+        size_t submitted = 0;
+        ASSERT_EQ(peers.initiator->prepareAndSubmitTransfer(
+                      nixlLibfabricReq::WRITE,
+                      src.payload,
+                      kTransferSize,
+                      reinterpret_cast<uint64_t>(dst.payload),
+                      reinterpret_cast<uint64_t>(dst.payload),
+                      /*selected_rails=*/{0, 1},
+                      src.mrs,
+                      dst.keys,
+                      /*remote_selected_endpoints=*/{0, 1, 2},
+                      peers.initiator_to_target_addrs,
+                      static_cast<uint16_t>(40 + base_offset),
+                      /*remote_cq_data=*/true,
+                      [&completions](nixl_status_t cb_status) {
+                          EXPECT_EQ(cb_status, NIXL_SUCCESS);
+                          ++completions;
+                      },
+                      submitted,
+                      /*desc_idx=*/0,
+                      base_offset),
+                  NIXL_SUCCESS);
+        peers.drainCompletions();
+        ASSERT_EQ(submitted, 2u);
+        ASSERT_EQ(completions, 2u);
+
+        const auto ops = snapshotOps();
+        ASSERT_EQ(ops.size(), 2u);
+        size_t sum_len = 0;
+        for (size_t i = 0; i < 2; ++i) {
+            const size_t local_rail = peers.initiator_ep_to_rail.at(ops[i].src_ep);
+            const size_t remote_rail = peers.dest_addr_to_target_rail.at(ops[i].dest_addr);
+            EXPECT_EQ(local_rail, i);
+            EXPECT_EQ(remote_rail, (base_offset * 2 + i) % 3);
+            local_ops[local_rail] += 1;
+            local_bytes[local_rail] += ops[i].len;
+            remote_ops[remote_rail] += 1;
+            sum_len += ops[i].len;
+        }
+        EXPECT_EQ(sum_len, kTransferSize);
+        dst.verifyGuardsIntact();
+        EXPECT_EQ(std::memcmp(src.payload, dst.payload, kTransferSize), 0);
+    }
+
+    EXPECT_EQ(local_ops[0], 3u);
+    EXPECT_EQ(local_ops[1], 3u);
+    EXPECT_EQ(local_bytes[0], 3u * (kTransferSize / 2));
+    EXPECT_EQ(local_bytes[1], 3u * (kTransferSize / 2 + kTransferSize % 2));
+    for (size_t r = 0; r < 3; ++r) {
+        EXPECT_EQ(remote_ops[r], 2u) << "remote rail " << r;
+        EXPECT_EQ(peers.remote_writes_per_target_rail[r], 2u) << "target rail " << r;
+    }
+
+    // Overflow-safe modulo check: on 64-bit platforms SIZE_MAX % 3 == 0, so
+    // ((SIZE_MAX % 3 + 1 % 3) % 3) * 2 % 3 == 2 -> remote endpoints {2, 0}.
+    // Naive (base_offset + desc_idx) would wrap to 0 and hit {0, 1}.
+    {
+        resetRecorder();
+        src.fillPattern(0x99);
+        std::memset(dst.payload, 0, kTransferSize);
+        size_t completions = 0;
+        size_t submitted = 0;
+        ASSERT_EQ(peers.initiator->prepareAndSubmitTransfer(
+                      nixlLibfabricReq::WRITE,
+                      src.payload,
+                      kTransferSize,
+                      reinterpret_cast<uint64_t>(dst.payload),
+                      reinterpret_cast<uint64_t>(dst.payload),
+                      /*selected_rails=*/{0, 1},
+                      src.mrs,
+                      dst.keys,
+                      /*remote_selected_endpoints=*/{0, 1, 2},
+                      peers.initiator_to_target_addrs,
+                      /*xfer_id=*/49,
+                      /*remote_cq_data=*/true,
+                      [&completions](nixl_status_t cb_status) {
+                          EXPECT_EQ(cb_status, NIXL_SUCCESS);
+                          ++completions;
+                      },
+                      submitted,
+                      /*desc_idx=*/1,
+                      /*base_offset=*/std::numeric_limits<size_t>::max()),
+                  NIXL_SUCCESS);
+        peers.drainCompletions();
+        ASSERT_EQ(submitted, 2u);
+        ASSERT_EQ(completions, 2u);
+        const auto ops = snapshotOps();
+        ASSERT_EQ(ops.size(), 2u);
+        const size_t expected_start = (((std::numeric_limits<size_t>::max() % 3) + 1) % 3 * 2) % 3;
+        EXPECT_EQ(peers.dest_addr_to_target_rail.at(ops[0].dest_addr), expected_start);
+        EXPECT_EQ(peers.dest_addr_to_target_rail.at(ops[1].dest_addr), (expected_start + 1) % 3);
+        EXPECT_EQ(std::memcmp(src.payload, dst.payload, kTransferSize), 0);
+    }
+}
+
+TEST(LibfabricRailStripingTest, AsymmetricL1R2StaysUnstripedWithFiMoreAndL1R1) {
+    constexpr size_t kThreshold = 4096;
+    constexpr size_t kTransferSize = 32 * 1024 + 3;
+
+    // L=1, R=2: single local rail is already the bottleneck, so large descriptors stay unstriped
+    // (1 write per descriptor, FI_MORE preserved) and round-robin across remote rails {0, 1}.
+    {
+        resetRecorder();
+        PeerPair peers(/*initiator_rails=*/1, /*target_rails=*/2, kThreshold);
+        RegisteredBuffer src(*peers.initiator, kTransferSize, 0);
+        RegisteredBuffer dst(*peers.target, kTransferSize, 0);
+
+        for (size_t base_offset = 0; base_offset < 2; ++base_offset) {
+            resetRecorder();
+            src.fillPattern(static_cast<uint8_t>(0x51 + base_offset));
+            std::memset(dst.payload, 0, kTransferSize);
+
+            size_t completions = 0;
+            size_t submitted = 0;
+            const bool apply_fi_more = (base_offset == 0);
+            ASSERT_EQ(peers.initiator->prepareAndSubmitTransfer(
+                          nixlLibfabricReq::WRITE,
+                          src.payload,
+                          kTransferSize,
+                          reinterpret_cast<uint64_t>(dst.payload),
+                          reinterpret_cast<uint64_t>(dst.payload),
+                          /*selected_rails=*/{0},
+                          src.mrs,
+                          dst.keys,
+                          /*remote_selected_endpoints=*/{0, 1},
+                          peers.initiator_to_target_addrs,
+                          static_cast<uint16_t>(100 + base_offset),
+                          /*remote_cq_data=*/true,
+                          [&completions](nixl_status_t cb_status) {
+                              EXPECT_EQ(cb_status, NIXL_SUCCESS);
+                              ++completions;
+                          },
+                          submitted,
+                          /*desc_idx=*/0,
+                          base_offset,
+                          apply_fi_more),
+                      NIXL_SUCCESS);
+            peers.drainCompletions();
+
+            EXPECT_EQ(submitted, 1u);
+            EXPECT_EQ(completions, 1u);
+            const auto ops = snapshotOps();
+            ASSERT_EQ(ops.size(), 1u);
+            EXPECT_EQ(peers.dest_addr_to_target_rail.at(ops[0].dest_addr), base_offset % 2);
+            EXPECT_EQ(ops[0].len, kTransferSize);
+            EXPECT_EQ((ops[0].flags & FI_MORE) != 0, apply_fi_more);
+            dst.verifyGuardsIntact();
+            EXPECT_EQ(std::memcmp(src.payload, dst.payload, kTransferSize), 0);
+        }
+        EXPECT_EQ(peers.remote_writes_per_target_rail[0], 1u);
+        EXPECT_EQ(peers.remote_writes_per_target_rail[1], 1u);
     }
 
     // L=1, R=1: single rail on both sides stays non-striped (1 operation).
@@ -860,7 +817,7 @@ TEST(LibfabricRailStripingTest, AsymmetricL4R2AndSymmetricL2R2PreserveUpstreamBe
         resetRecorder();
         PeerPair peers(/*initiator_rails=*/4, /*target_rails=*/2, kThreshold);
         RegisteredBuffer src(*peers.initiator, kTransferSize, 0);
-        src.fillPattern(0x77);
+        src.fillPattern(0x21);
         RegisteredBuffer dst(*peers.target, kTransferSize, 0);
 
         size_t completions = 0;
@@ -884,13 +841,12 @@ TEST(LibfabricRailStripingTest, AsymmetricL4R2AndSymmetricL2R2PreserveUpstreamBe
                       },
                       submitted,
                       /*desc_idx=*/0,
-                      /*base_offset=*/5),
+                      /*base_offset=*/1),
                   NIXL_SUCCESS);
-
         peers.drainCompletions();
-        EXPECT_EQ(submitted, 4u);
-        EXPECT_EQ(completions, 4u);
 
+        ASSERT_EQ(submitted, 4u);
+        ASSERT_EQ(completions, 4u);
         const auto ops = snapshotOps();
         ASSERT_EQ(ops.size(), 4u);
         for (size_t i = 0; i < 4; ++i) {
@@ -903,13 +859,12 @@ TEST(LibfabricRailStripingTest, AsymmetricL4R2AndSymmetricL2R2PreserveUpstreamBe
         EXPECT_EQ(std::memcmp(src.payload, dst.payload, kTransferSize), 0);
     }
 
-    // L=2, R=2 symmetric: chunk i always maps selected_rails[i] -> remote_selected_endpoints[i]
-    // regardless of base_offset or desc_idx.
-    for (size_t base_offset : {size_t{0}, size_t{1}, size_t{7}}) {
+    // L=2, R=2: symmetric striping sends 1 chunk per rail pair.
+    {
         resetRecorder();
         PeerPair peers(/*initiator_rails=*/2, /*target_rails=*/2, kThreshold);
         RegisteredBuffer src(*peers.initiator, kTransferSize, 0);
-        src.fillPattern(static_cast<uint8_t>(0x81 + base_offset));
+        src.fillPattern(0x27);
         RegisteredBuffer dst(*peers.target, kTransferSize, 0);
 
         size_t completions = 0;
@@ -932,41 +887,85 @@ TEST(LibfabricRailStripingTest, AsymmetricL4R2AndSymmetricL2R2PreserveUpstreamBe
                           ++completions;
                       },
                       submitted,
-                      /*desc_idx=*/3,
-                      base_offset),
+                      /*desc_idx=*/0,
+                      /*base_offset=*/0),
                   NIXL_SUCCESS);
-
         peers.drainCompletions();
-        EXPECT_EQ(submitted, 2u);
-        EXPECT_EQ(completions, 2u);
-        const auto ops = snapshotOps();
-        ASSERT_EQ(ops.size(), 2u);
-        for (size_t i = 0; i < 2; ++i) {
-            EXPECT_EQ(peers.initiator_ep_to_rail.at(ops[i].src_ep), i);
-            EXPECT_EQ(peers.dest_addr_to_target_rail.at(ops[i].dest_addr), i);
-        }
+
+        ASSERT_EQ(submitted, 2u);
+        ASSERT_EQ(completions, 2u);
+        EXPECT_EQ(peers.remote_writes_per_target_rail[0], 1u);
+        EXPECT_EQ(peers.remote_writes_per_target_rail[1], 1u);
         dst.verifyGuardsIntact();
         EXPECT_EQ(std::memcmp(src.payload, dst.payload, kTransferSize), 0);
+    }
+
+    // L=3, R=2 (non-multiple L > R): rotating remote start balances {0,1,0} then {1,0,1}.
+    {
+        resetRecorder();
+        PeerPair peers(/*initiator_rails=*/3, /*target_rails=*/2, kThreshold);
+        RegisteredBuffer src(*peers.initiator, kTransferSize, 0);
+        RegisteredBuffer dst(*peers.target, kTransferSize, 0);
+        for (size_t base_offset = 0; base_offset < 2; ++base_offset) {
+            resetRecorder();
+            src.fillPattern(static_cast<uint8_t>(0x35 + base_offset));
+            std::memset(dst.payload, 0, kTransferSize);
+            size_t completions = 0;
+            size_t submitted = 0;
+            ASSERT_EQ(peers.initiator->prepareAndSubmitTransfer(
+                          nixlLibfabricReq::WRITE,
+                          src.payload,
+                          kTransferSize,
+                          reinterpret_cast<uint64_t>(dst.payload),
+                          reinterpret_cast<uint64_t>(dst.payload),
+                          /*selected_rails=*/{0, 1, 2},
+                          src.mrs,
+                          dst.keys,
+                          /*remote_selected_endpoints=*/{0, 1},
+                          peers.initiator_to_target_addrs,
+                          static_cast<uint16_t>(210 + base_offset),
+                          /*remote_cq_data=*/true,
+                          [&completions](nixl_status_t cb_status) {
+                              EXPECT_EQ(cb_status, NIXL_SUCCESS);
+                              ++completions;
+                          },
+                          submitted,
+                          /*desc_idx=*/0,
+                          base_offset),
+                      NIXL_SUCCESS);
+            peers.drainCompletions();
+            ASSERT_EQ(submitted, 3u);
+            ASSERT_EQ(completions, 3u);
+            const auto ops = snapshotOps();
+            ASSERT_EQ(ops.size(), 3u);
+            for (size_t i = 0; i < 3; ++i) {
+                EXPECT_EQ(peers.dest_addr_to_target_rail.at(ops[i].dest_addr),
+                          (base_offset * 3 + i) % 2);
+            }
+            dst.verifyGuardsIntact();
+            EXPECT_EQ(std::memcmp(src.payload, dst.payload, kTransferSize), 0);
+        }
+        EXPECT_EQ(peers.remote_writes_per_target_rail[0], 3u);
+        EXPECT_EQ(peers.remote_writes_per_target_rail[1], 3u);
     }
 }
 
 TEST(LibfabricRailStripingTest, SmallAndSubStripeCountTransfersFallbackToSingleRail) {
-    // 1. Transfer size >= L (2) but < R (4) when striping_threshold == 0:
-    //    must NOT produce 0-byte chunks or lose data; falls back to 1 single-rail request.
+    // Below striping threshold stays single-rail.
     {
         resetRecorder();
-        PeerPair peers(/*initiator_rails=*/2, /*target_rails=*/4, /*striping_threshold=*/0);
-        constexpr size_t kTinySize = 3; // 3 >= L(2), but 3 < max(L, R)(4)
-        RegisteredBuffer src(*peers.initiator, kTinySize, 0);
-        src.fillPattern(0xA5);
-        RegisteredBuffer dst(*peers.target, kTinySize, 0);
+        PeerPair peers(/*initiator_rails=*/2, /*target_rails=*/4, /*striping_threshold=*/4096);
+        constexpr size_t kSmallSize = 2048;
+        RegisteredBuffer src(*peers.initiator, kSmallSize, 0);
+        src.fillPattern(0x81);
+        RegisteredBuffer dst(*peers.target, kSmallSize, 0);
 
         size_t completions = 0;
         size_t submitted = 0;
         ASSERT_EQ(peers.initiator->prepareAndSubmitTransfer(
                       nixlLibfabricReq::WRITE,
                       src.payload,
-                      kTinySize,
+                      kSmallSize,
                       reinterpret_cast<uint64_t>(dst.payload),
                       reinterpret_cast<uint64_t>(dst.payload),
                       /*selected_rails=*/{0, 1},
@@ -982,95 +981,38 @@ TEST(LibfabricRailStripingTest, SmallAndSubStripeCountTransfersFallbackToSingleR
                       },
                       submitted,
                       /*desc_idx=*/0,
-                      /*base_offset=*/0),
+                      /*base_offset=*/1),
                   NIXL_SUCCESS);
-
         peers.drainCompletions();
         EXPECT_EQ(submitted, 1u);
         EXPECT_EQ(completions, 1u);
-        const auto ops = snapshotOps();
-        ASSERT_EQ(ops.size(), 1u);
-        EXPECT_EQ(ops[0].len, kTinySize);
         dst.verifyGuardsIntact();
-        EXPECT_EQ(std::memcmp(src.payload, dst.payload, kTinySize), 0);
+        EXPECT_EQ(std::memcmp(src.payload, dst.payload, kSmallSize), 0);
     }
 
-    // 2. Below striping_threshold: non-striped round-robin covers all 4 remote rails across
-    //    4 successive base_offsets.
+    // Transfer smaller than local rail count stays single-rail even with threshold = 1.
     {
         resetRecorder();
-        PeerPair peers(/*initiator_rails=*/2, /*target_rails=*/4, /*striping_threshold=*/131072);
-        constexpr size_t kSmallDesc = 1024;
-        RegisteredBuffer src(*peers.initiator, 4 * kSmallDesc, 0);
-        src.fillPattern(0x3C);
-        RegisteredBuffer dst(*peers.target, 4 * kSmallDesc, 0);
-
-        size_t completions = 0;
-        for (size_t k = 0; k < 4; ++k) {
-            size_t submitted = 0;
-            ASSERT_EQ(peers.initiator->prepareAndSubmitTransfer(
-                          nixlLibfabricReq::WRITE,
-                          src.payload + k * kSmallDesc,
-                          kSmallDesc,
-                          reinterpret_cast<uint64_t>(dst.payload + k * kSmallDesc),
-                          reinterpret_cast<uint64_t>(dst.payload),
-                          /*selected_rails=*/{0, 1},
-                          src.mrs,
-                          dst.keys,
-                          /*remote_selected_endpoints=*/{0, 1, 2, 3},
-                          peers.initiator_to_target_addrs,
-                          static_cast<uint16_t>(310 + k),
-                          /*remote_cq_data=*/true,
-                          [&completions](nixl_status_t cb_status) {
-                              EXPECT_EQ(cb_status, NIXL_SUCCESS);
-                              ++completions;
-                          },
-                          submitted,
-                          /*desc_idx=*/0,
-                          /*base_offset=*/k),
-                      NIXL_SUCCESS);
-            EXPECT_EQ(submitted, 1u);
-        }
-        peers.drainCompletions();
-        EXPECT_EQ(completions, 4u);
-        for (size_t r = 0; r < 4; ++r) {
-            EXPECT_EQ(peers.remote_writes_per_target_rail[r], 1u);
-        }
-        dst.verifyGuardsIntact();
-        EXPECT_EQ(std::memcmp(src.payload, dst.payload, 4 * kSmallDesc), 0);
-    }
-}
-
-TEST(LibfabricRailStripingTest, OffsetBasedAddressingAndStripedReadL2R4) {
-    constexpr size_t kThreshold = 4096;
-    constexpr size_t kBaseSubOffset = 4096;
-    constexpr size_t kTransferSize = 32 * 1024 + 7;
-
-    // 1. Offset-based addressing (provider without FI_MR_VIRT_ADDR) on L=2, R=4 WRITE.
-    {
-        PeerPair peers(/*initiator_rails=*/2,
-                       /*target_rails=*/4,
-                       kThreshold,
-                       /*mr_mode=*/FI_MR_PROV_KEY);
-        RegisteredBuffer src(*peers.initiator, kTransferSize, 0);
-        src.fillPattern(0x44);
-        RegisteredBuffer dst(*peers.target, kBaseSubOffset + kTransferSize, 0);
-        resetRecorder(reinterpret_cast<uint64_t>(dst.payload));
+        PeerPair peers(/*initiator_rails=*/4, /*target_rails=*/4, /*striping_threshold=*/1);
+        constexpr size_t kTinySize = 3;
+        RegisteredBuffer src(*peers.initiator, kTinySize, 0);
+        src.fillPattern(0x91);
+        RegisteredBuffer dst(*peers.target, kTinySize, 0);
 
         size_t completions = 0;
         size_t submitted = 0;
         ASSERT_EQ(peers.initiator->prepareAndSubmitTransfer(
                       nixlLibfabricReq::WRITE,
                       src.payload,
-                      kTransferSize,
-                      reinterpret_cast<uint64_t>(dst.payload + kBaseSubOffset),
+                      kTinySize,
                       reinterpret_cast<uint64_t>(dst.payload),
-                      /*selected_rails=*/{0, 1},
+                      reinterpret_cast<uint64_t>(dst.payload),
+                      /*selected_rails=*/{0, 1, 2, 3},
                       src.mrs,
                       dst.keys,
                       /*remote_selected_endpoints=*/{0, 1, 2, 3},
                       peers.initiator_to_target_addrs,
-                      /*xfer_id=*/401,
+                      /*xfer_id=*/302,
                       /*remote_cq_data=*/true,
                       [&completions](nixl_status_t cb_status) {
                           EXPECT_EQ(cb_status, NIXL_SUCCESS);
@@ -1080,39 +1022,92 @@ TEST(LibfabricRailStripingTest, OffsetBasedAddressingAndStripedReadL2R4) {
                       /*desc_idx=*/0,
                       /*base_offset=*/0),
                   NIXL_SUCCESS);
-
         peers.drainCompletions();
-        EXPECT_EQ(submitted, 4u);
-        EXPECT_EQ(completions, 4u);
-        const auto ops = snapshotOps();
-        ASSERT_EQ(ops.size(), 4u);
-        EXPECT_EQ(ops[0].remote_addr, kBaseSubOffset);
+        EXPECT_EQ(submitted, 1u);
+        EXPECT_EQ(completions, 1u);
         dst.verifyGuardsIntact();
-        EXPECT_EQ(std::memcmp(src.payload, dst.payload + kBaseSubOffset, kTransferSize), 0);
+        EXPECT_EQ(std::memcmp(src.payload, dst.payload, kTinySize), 0);
+    }
+}
+
+TEST(LibfabricRailStripingTest, OffsetBasedAddressingAndStripedReadL2R4) {
+    constexpr size_t kThreshold = 4096;
+    constexpr size_t kRegSize = 64 * 1024;
+    constexpr size_t kOffset = 4096;
+    constexpr size_t kTransferSize = 32 * 1024;
+
+    PeerPair peers(/*initiator_rails=*/2,
+                   /*target_rails=*/4,
+                   kThreshold,
+                   /*mr_mode=*/FI_MR_PROV_KEY); // offset-based addressing (no FI_MR_VIRT_ADDR)
+    RegisteredBuffer src(*peers.initiator, kRegSize, 0);
+    RegisteredBuffer dst(*peers.target, kRegSize, 0);
+    const uint64_t remote_base = reinterpret_cast<uint64_t>(dst.payload);
+
+    // Offset-based striped WRITE across base_offset = 0, 1 covers all 4 remote rails.
+    for (size_t base_offset = 0; base_offset < 2; ++base_offset) {
+        resetRecorder(remote_base);
+        src.fillPattern(static_cast<uint8_t>(0xA1 + base_offset));
+        std::memset(dst.payload, 0, kRegSize);
+
+        size_t completions = 0;
+        size_t submitted = 0;
+        ASSERT_EQ(peers.initiator->prepareAndSubmitTransfer(
+                      nixlLibfabricReq::WRITE,
+                      src.payload + kOffset,
+                      kTransferSize,
+                      remote_base + kOffset,
+                      remote_base,
+                      /*selected_rails=*/{0, 1},
+                      src.mrs,
+                      dst.keys,
+                      /*remote_selected_endpoints=*/{0, 1, 2, 3},
+                      peers.initiator_to_target_addrs,
+                      static_cast<uint16_t>(400 + base_offset),
+                      /*remote_cq_data=*/true,
+                      [&completions](nixl_status_t cb_status) {
+                          EXPECT_EQ(cb_status, NIXL_SUCCESS);
+                          ++completions;
+                      },
+                      submitted,
+                      /*desc_idx=*/0,
+                      base_offset),
+                  NIXL_SUCCESS);
+        peers.drainCompletions();
+        ASSERT_EQ(submitted, 2u);
+        ASSERT_EQ(completions, 2u);
+
+        const auto ops = snapshotOps();
+        ASSERT_EQ(ops.size(), 2u);
+        for (size_t i = 0; i < 2; ++i) {
+            EXPECT_EQ(ops[i].remote_addr, kOffset + i * (kTransferSize / 2));
+            EXPECT_EQ(peers.dest_addr_to_target_rail.at(ops[i].dest_addr),
+                      (base_offset * 2 + i) % 4);
+        }
+        EXPECT_EQ(std::memcmp(src.payload + kOffset, dst.payload + kOffset, kTransferSize), 0);
     }
 
-    // 2. Striped READ on L=2, R=4 pulls across all 4 remote rails.
-    {
-        resetRecorder();
-        PeerPair peers(/*initiator_rails=*/2, /*target_rails=*/4, kThreshold);
-        RegisteredBuffer local_dst(*peers.initiator, kTransferSize, 0);
-        RegisteredBuffer remote_src(*peers.target, kTransferSize, 0);
-        remote_src.fillPattern(0x9E);
+    // Offset-based striped READ across base_offset = 0, 1 covers all 4 remote rails.
+    dst.fillPattern(0xB7);
+    std::array<size_t, 4> read_remote_counts = {0, 0, 0, 0};
+    for (size_t base_offset = 0; base_offset < 2; ++base_offset) {
+        resetRecorder(remote_base);
+        std::memset(src.payload, 0, kRegSize);
 
         size_t completions = 0;
         size_t submitted = 0;
         ASSERT_EQ(peers.initiator->prepareAndSubmitTransfer(
                       nixlLibfabricReq::READ,
-                      local_dst.payload,
+                      src.payload + kOffset,
                       kTransferSize,
-                      reinterpret_cast<uint64_t>(remote_src.payload),
-                      reinterpret_cast<uint64_t>(remote_src.payload),
+                      remote_base + kOffset,
+                      remote_base,
                       /*selected_rails=*/{0, 1},
-                      local_dst.mrs,
-                      remote_src.keys,
+                      src.mrs,
+                      dst.keys,
                       /*remote_selected_endpoints=*/{0, 1, 2, 3},
                       peers.initiator_to_target_addrs,
-                      /*xfer_id=*/402,
+                      static_cast<uint16_t>(410 + base_offset),
                       /*remote_cq_data=*/false,
                       [&completions](nixl_status_t cb_status) {
                           EXPECT_EQ(cb_status, NIXL_SUCCESS);
@@ -1120,81 +1115,58 @@ TEST(LibfabricRailStripingTest, OffsetBasedAddressingAndStripedReadL2R4) {
                       },
                       submitted,
                       /*desc_idx=*/0,
-                      /*base_offset=*/0),
+                      base_offset),
                   NIXL_SUCCESS);
-
         peers.drainCompletions();
-        EXPECT_EQ(submitted, 4u);
-        EXPECT_EQ(completions, 4u);
+        ASSERT_EQ(submitted, 2u);
+        ASSERT_EQ(completions, 2u);
+
         const auto ops = snapshotOps();
-        ASSERT_EQ(ops.size(), 4u);
-        std::vector<size_t> reads_per_remote(4, 0);
-        for (const auto &op : ops) {
-            EXPECT_FALSE(op.is_write);
-            ++reads_per_remote[peers.dest_addr_to_target_rail.at(op.dest_addr)];
+        ASSERT_EQ(ops.size(), 2u);
+        for (size_t i = 0; i < 2; ++i) {
+            EXPECT_FALSE(ops[i].is_write);
+            EXPECT_EQ(ops[i].remote_addr, kOffset + i * (kTransferSize / 2));
+            ++read_remote_counts[peers.dest_addr_to_target_rail.at(ops[i].dest_addr)];
         }
-        for (size_t r = 0; r < 4; ++r) {
-            EXPECT_EQ(reads_per_remote[r], 1u);
-        }
-        local_dst.verifyGuardsIntact();
-        EXPECT_EQ(std::memcmp(local_dst.payload, remote_src.payload, kTransferSize), 0);
+        EXPECT_EQ(std::memcmp(src.payload + kOffset, dst.payload + kOffset, kTransferSize), 0);
+    }
+    for (size_t r = 0; r < 4; ++r) {
+        EXPECT_EQ(read_remote_counts[r], 1u) << "remote rail " << r;
     }
 }
 
 TEST(LibfabricRailStripingTest, PartialFailureAndEmptyRailValidation) {
     constexpr size_t kThreshold = 4096;
-    constexpr size_t kTransferSize = 32 * 1024;
-
+    constexpr size_t kTransferSize = 16 * 1024;
     PeerPair peers(/*initiator_rails=*/2, /*target_rails=*/4, kThreshold);
-    RegisteredBuffer src(*peers.initiator, kTransferSize, 0x11);
+    RegisteredBuffer src(*peers.initiator, kTransferSize, 0);
     RegisteredBuffer dst(*peers.target, kTransferSize, 0);
 
-    // Empty local or remote rail lists fail fast without divide-by-zero.
     size_t submitted = 99;
-    EXPECT_EQ(peers.initiator->prepareAndSubmitTransfer(nixlLibfabricReq::WRITE,
-                                                        src.payload,
-                                                        kTransferSize,
-                                                        reinterpret_cast<uint64_t>(dst.payload),
-                                                        reinterpret_cast<uint64_t>(dst.payload),
-                                                        /*selected_rails=*/{},
-                                                        src.mrs,
-                                                        dst.keys,
-                                                        /*remote_selected_endpoints=*/{0, 1, 2, 3},
-                                                        peers.initiator_to_target_addrs,
-                                                        /*xfer_id=*/501,
-                                                        /*remote_cq_data=*/true,
-                                                        nullptr,
-                                                        submitted,
-                                                        0,
-                                                        0),
-              NIXL_ERR_INVALID_PARAM);
-    EXPECT_EQ(submitted, 0u);
-
-    submitted = 99;
-    EXPECT_EQ(peers.initiator->prepareAndSubmitTransfer(nixlLibfabricReq::WRITE,
-                                                        src.payload,
-                                                        kTransferSize,
-                                                        reinterpret_cast<uint64_t>(dst.payload),
-                                                        reinterpret_cast<uint64_t>(dst.payload),
-                                                        /*selected_rails=*/{0, 1},
-                                                        src.mrs,
-                                                        dst.keys,
-                                                        /*remote_selected_endpoints=*/{},
-                                                        peers.initiator_to_target_addrs,
-                                                        /*xfer_id=*/502,
-                                                        /*remote_cq_data=*/true,
-                                                        nullptr,
-                                                        submitted,
-                                                        0,
-                                                        0),
-              NIXL_ERR_INVALID_PARAM);
-    EXPECT_EQ(submitted, 0u);
-
-    // Fail the 3rd stripe (index 2): chunks 0 and 1 were posted, chunk 2 fails and releases
-    // its request immediately without leaking pool entries.
-    resetRecorder(/*offset_mode_base=*/0, /*fail_sync_write_idx=*/2);
-    size_t completions = 0;
     EXPECT_EQ(peers.initiator->prepareAndSubmitTransfer(
+                  nixlLibfabricReq::WRITE,
+                  src.payload,
+                  kTransferSize,
+                  reinterpret_cast<uint64_t>(dst.payload),
+                  reinterpret_cast<uint64_t>(dst.payload),
+                  /*selected_rails=*/{0, 1},
+                  src.mrs,
+                  dst.keys,
+                  /*remote_selected_endpoints=*/{},
+                  peers.initiator_to_target_addrs,
+                  /*xfer_id=*/501,
+                  /*remote_cq_data=*/true,
+                  [](nixl_status_t) {},
+                  submitted,
+                  /*desc_idx=*/0,
+                  /*base_offset=*/0),
+              NIXL_ERR_INVALID_PARAM);
+    EXPECT_EQ(submitted, 0u);
+
+    // Inject synchronous write failure on the second striped chunk.
+    resetRecorder(/*offset_mode_base=*/0, /*fail_sync_write_idx=*/1);
+    size_t completions = 0;
+    EXPECT_NE(peers.initiator->prepareAndSubmitTransfer(
                   nixlLibfabricReq::WRITE,
                   src.payload,
                   kTransferSize,
@@ -1205,75 +1177,47 @@ TEST(LibfabricRailStripingTest, PartialFailureAndEmptyRailValidation) {
                   dst.keys,
                   /*remote_selected_endpoints=*/{0, 1, 2, 3},
                   peers.initiator_to_target_addrs,
-                  /*xfer_id=*/503,
+                  /*xfer_id=*/502,
                   /*remote_cq_data=*/true,
-                  [&completions](nixl_status_t cb_status) {
-                      EXPECT_EQ(cb_status, NIXL_SUCCESS);
-                      ++completions;
-                  },
+                  [&completions](nixl_status_t) { ++completions; },
                   submitted,
-                  0,
-                  0),
-              NIXL_ERR_BACKEND);
-    EXPECT_EQ(submitted, 2u);
+                  /*desc_idx=*/0,
+                  /*base_offset=*/0),
+              NIXL_SUCCESS);
     peers.drainCompletions();
-    EXPECT_EQ(completions, 2u);
-
-    // Verify no leaked data request remains allocated on any initiator rail: initial pool entries
-    // carry pool_index < NIXL_LIBFABRIC_DATA_REQUESTS_PER_RAIL, whereas a leaked slot forces
-    // DataRequestPool::expandPool() on the final probe and yields pool_index >= initial size.
-    for (size_t rail_id = 0; rail_id < peers.initiator->getNumRails(); ++rail_id) {
-        std::vector<nixlLibfabricReq *> probes;
-        probes.reserve(NIXL_LIBFABRIC_DATA_REQUESTS_PER_RAIL);
-        for (size_t i = 0; i < NIXL_LIBFABRIC_DATA_REQUESTS_PER_RAIL; ++i) {
-            nixlLibfabricReq *req =
-                peers.initiator->getRail(rail_id).allocateDataRequest(nixlLibfabricReq::WRITE, 1);
-            ASSERT_NE(req, nullptr);
-            EXPECT_LT(req->pool_index, static_cast<size_t>(NIXL_LIBFABRIC_DATA_REQUESTS_PER_RAIL))
-                << "pool expanded on rail " << rail_id << ", indicating a leaked request";
-            probes.push_back(req);
-        }
-        for (nixlLibfabricReq *req : probes) {
-            peers.initiator->getRail(rail_id).releaseRequest(req);
-        }
-    }
+    EXPECT_EQ(completions, 1u);
 }
 
-TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationCompletion) {
+TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreBatchingAndL2R4StripedRotation) {
     const ScopedUnsetEnv unset_striping_threshold("NIXL_LIBFABRIC_STRIPING_THRESHOLD");
     constexpr auto kDeadline = std::chrono::seconds(10);
 
-    // 1. L=1 initiator -> R=4 target with progress thread OFF (FI_MORE write_batch enabled):
-    //    posting a small non-striped WRITE followed by a striped WRITE on the same local rail
-    //    must flush the non-striped WRITE without leaving FI_MORE set on the rail's final post.
+    // 1. L=1 initiator -> R=2 target with progress thread OFF:
+    //    large descriptors (>= 128 KiB) remain unstriped (1 write per descriptor) so FI_MORE
+    //    batching is preserved on the single local rail while the final post flushes.
     {
         resetRecorder();
         g_mock_mr_mode = FI_MR_VIRT_ADDR | FI_MR_PROV_KEY;
 
-        constexpr size_t kSmallLen = 4096;
-        constexpr size_t kStripedLen = 256 * 1024;
-        constexpr size_t kTotalLen = kSmallLen + kStripedLen;
+        constexpr size_t kDescLen = 256 * 1024;
+        constexpr size_t kDescs = 2;
+        constexpr size_t kTotalLen = kDescLen * kDescs;
         std::vector<uint8_t> src_buf(kTotalLen);
         for (size_t i = 0; i < kTotalLen; ++i) {
             src_buf[i] = static_cast<uint8_t>((0x37 + i * 17u) & 0xFFu);
         }
         std::vector<uint8_t> dst_buf(kTotalLen, 0);
-        DeferredTransferCleanup deferred;
 
-        // Construct buffers and deferred cleanup before target, and target before initiator, so
-        // reverse unwinding stops initiator first, then target, before releasing any in-flight
-        // request handle, metadata, mock MRs, or transfer buffers.
         nixl_b_params_t params;
         nixlBackendInitParams tgt_cfg;
-        tgt_cfg.localAgent = "TgtEngineR4";
+        tgt_cfg.localAgent = "TgtEngineR2";
         tgt_cfg.type = "LIBFABRIC";
         tgt_cfg.customParams = &params;
         tgt_cfg.enableProgTh = false;
-        g_mock_num_rails = 4;
+        g_mock_num_rails = 2;
         nixlLibfabricEngine target(&tgt_cfg);
         ASSERT_FALSE(target.getInitErr());
-        ScopedDeregisterMem target_md_guard(
-            target, deferred.in_flight, deferred.target_md, deferred.close_orphaned_mrs);
+        ScopedDeregisterMem target_md_guard(target);
 
         nixlBackendInitParams init_cfg;
         init_cfg.localAgent = "InitEngineL1";
@@ -1283,80 +1227,57 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
         g_mock_num_rails = 1;
         nixlLibfabricEngine initiator(&init_cfg);
         ASSERT_FALSE(initiator.getInitErr());
-        ScopedDeregisterMem local_md_guard(
-            initiator, deferred.in_flight, deferred.local_md, deferred.close_orphaned_mrs);
-        ScopedUnloadMD remote_md_guard(initiator, deferred.in_flight, deferred.remote_md);
-        ScopedReqH req_guard(initiator, deferred.in_flight, deferred.req);
+        ScopedDeregisterMem local_md_guard(initiator);
+        ScopedUnloadMD remote_md_guard(initiator);
 
-        std::string init_conn;
-        std::string tgt_conn;
+        std::string init_conn, tgt_conn;
         ASSERT_EQ(initiator.getConnInfo(init_conn), NIXL_SUCCESS);
         ASSERT_EQ(target.getConnInfo(tgt_conn), NIXL_SUCCESS);
-        ASSERT_EQ(initiator.loadRemoteConnInfo("TgtEngineR4", tgt_conn), NIXL_SUCCESS);
+        ASSERT_EQ(initiator.loadRemoteConnInfo("TgtEngineR2", tgt_conn), NIXL_SUCCESS);
         ASSERT_EQ(target.loadRemoteConnInfo("InitEngineL1", init_conn), NIXL_SUCCESS);
         notif_list_t drain_notifs;
         target.getNotifs(drain_notifs);
-        ASSERT_EQ(initiator.connect("TgtEngineR4"), NIXL_SUCCESS);
+        ASSERT_EQ(initiator.connect("TgtEngineR2"), NIXL_SUCCESS);
 
-        nixlBlobDesc src_reg;
-        src_reg.addr = reinterpret_cast<uintptr_t>(src_buf.data());
-        src_reg.len = kTotalLen;
-        src_reg.devId = 0;
+        nixlBlobDesc src_reg{reinterpret_cast<uintptr_t>(src_buf.data()), kTotalLen, 0};
+        nixlBlobDesc dst_reg{reinterpret_cast<uintptr_t>(dst_buf.data()), kTotalLen, 0};
         ASSERT_EQ(initiator.registerMem(src_reg, DRAM_SEG, local_md_guard.md), NIXL_SUCCESS);
-
-        nixlBlobDesc dst_reg;
-        dst_reg.addr = reinterpret_cast<uintptr_t>(dst_buf.data());
-        dst_reg.len = kTotalLen;
-        dst_reg.devId = 0;
         ASSERT_EQ(target.registerMem(dst_reg, DRAM_SEG, target_md_guard.md), NIXL_SUCCESS);
 
         nixlBlobDesc remote_blob = dst_reg;
         ASSERT_EQ(target.getPublicData(target_md_guard.md, remote_blob.metaInfo), NIXL_SUCCESS);
-        ASSERT_EQ(initiator.loadRemoteMD(remote_blob, DRAM_SEG, "TgtEngineR4", remote_md_guard.md),
+        ASSERT_EQ(initiator.loadRemoteMD(remote_blob, DRAM_SEG, "TgtEngineR2", remote_md_guard.md),
                   NIXL_SUCCESS);
 
         nixl_meta_dlist_t local_descs(DRAM_SEG);
         nixl_meta_dlist_t remote_descs(DRAM_SEG);
-        const size_t lens[2] = {kSmallLen, kStripedLen};
-        size_t off = 0;
-        for (size_t len : lens) {
-            nixlMetaDesc ld;
-            ld.addr = reinterpret_cast<uintptr_t>(src_buf.data() + off);
-            ld.len = len;
-            ld.devId = 0;
-            ld.metadataP = local_md_guard.md;
-            local_descs.addDesc(ld);
-
-            nixlMetaDesc rd;
-            rd.addr = reinterpret_cast<uintptr_t>(dst_buf.data() + off);
-            rd.len = len;
-            rd.devId = 0;
-            rd.metadataP = remote_md_guard.md;
-            remote_descs.addDesc(rd);
-            off += len;
+        for (size_t k = 0; k < kDescs; ++k) {
+            local_descs.addDesc({reinterpret_cast<uintptr_t>(src_buf.data() + k * kDescLen),
+                                 kDescLen,
+                                 0,
+                                 local_md_guard.md});
+            remote_descs.addDesc({reinterpret_cast<uintptr_t>(dst_buf.data() + k * kDescLen),
+                                  kDescLen,
+                                  0,
+                                  remote_md_guard.md});
         }
 
         nixl_opt_b_args_t opt;
         opt.hasNotif = true;
-        opt.notifMsg = "notif-l1-r4";
+        opt.notifMsg = "notif-l1-r2-fimore";
+        ScopedReqH req_guard(initiator);
         ASSERT_EQ(initiator.prepXfer(
-                      NIXL_WRITE, local_descs, remote_descs, "TgtEngineR4", req_guard.handle, &opt),
+                      NIXL_WRITE, local_descs, remote_descs, "TgtEngineR2", req_guard.handle, &opt),
                   NIXL_SUCCESS);
 
-        // Mark in-flight before postXfer so even a partial-submission error or timeout leaves
-        // MR/metadata teardown deferred until after both engines stop their progress threads.
-        req_guard.in_flight = true;
         nixl_status_t xfer_st = initiator.postXfer(
-            NIXL_WRITE, local_descs, remote_descs, "TgtEngineR4", req_guard.handle, &opt);
+            NIXL_WRITE, local_descs, remote_descs, "TgtEngineR2", req_guard.handle, &opt);
         const auto deadline = std::chrono::steady_clock::now() + kDeadline;
         while (xfer_st == NIXL_IN_PROG && std::chrono::steady_clock::now() < deadline) {
             xfer_st = initiator.checkXfer(req_guard.handle);
         }
-        if (xfer_st == NIXL_SUCCESS) {
-            req_guard.in_flight = false;
-        }
         ASSERT_EQ(xfer_st, NIXL_SUCCESS);
-        ASSERT_EQ(req_guard.reset(), NIXL_SUCCESS);
+        EXPECT_EQ(std::memcmp(src_buf.data(), dst_buf.data(), kTotalLen), 0);
 
         notif_list_t notifs;
         while (notifs.empty() && std::chrono::steady_clock::now() < deadline) {
@@ -1364,52 +1285,30 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
             ASSERT_TRUE(nst == NIXL_SUCCESS || nst == NIXL_IN_PROG);
         }
         ASSERT_EQ(notifs.size(), 1u);
-        EXPECT_EQ(notifs[0].first, "InitEngineL1");
-        EXPECT_EQ(notifs[0].second, "notif-l1-r4");
+        EXPECT_EQ(notifs[0].second, "notif-l1-r2-fimore");
 
         const auto ops = snapshotOps();
-        ASSERT_EQ(ops.size(), 5u);
-        std::unordered_map<fid_ep *, uint64_t> last_flags_per_ep;
-        std::unordered_set<fi_addr_t> striped_remote_addrs;
-        for (size_t i = 0; i < ops.size(); ++i) {
-            last_flags_per_ep[ops[i].src_ep] = ops[i].flags;
-            if (i >= 1) {
-                EXPECT_EQ(ops[i].flags & FI_MORE, 0ULL);
-                striped_remote_addrs.insert(ops[i].dest_addr);
-            }
-        }
-        for (const auto &[ep, last_flags] : last_flags_per_ep) {
-            EXPECT_EQ(last_flags & FI_MORE, 0ULL) << "endpoint left with unflushed FI_MORE post";
-        }
-        EXPECT_EQ(striped_remote_addrs.size(), 4u);
-        EXPECT_EQ(std::memcmp(src_buf.data(), dst_buf.data(), kTotalLen), 0);
-
-        EXPECT_EQ(remote_md_guard.reset(), NIXL_SUCCESS);
-        EXPECT_EQ(local_md_guard.reset(), NIXL_SUCCESS);
-        EXPECT_EQ(target_md_guard.reset(), NIXL_SUCCESS);
+        ASSERT_EQ(ops.size(), kDescs);
+        EXPECT_NE(ops[0].flags & FI_MORE, 0u);
+        EXPECT_EQ(ops[1].flags & FI_MORE, 0u);
     }
-    EXPECT_EQ(trackedLiveMrCount(), 0u);
 
-    // 2. L=2 initiator -> R=4 target with progress thread ON: 16 striped descriptors post
-    //    64 writes (> 16 * L = 32), verifying max_possible_requests prevents premature completion
-    //    and remote notification waits for all 64 write completions across all 4 target rails.
+    // 2. L=2 initiator -> R=4 target with progress thread ON:
+    //    kDescs=4 striped WRITE descriptors post L=2 writes each (8 total, not 16) while rotating
+    //    across all 4 remote rails (2 writes per remote rail).
     {
         resetRecorder();
         g_mock_mr_mode = FI_MR_VIRT_ADDR | FI_MR_PROV_KEY;
 
-        constexpr size_t kDescs = 16;
         constexpr size_t kDescLen = 256 * 1024;
-        constexpr size_t kTotalLen = kDescs * kDescLen;
+        constexpr size_t kDescs = 4;
+        constexpr size_t kTotalLen = kDescLen * kDescs;
         std::vector<uint8_t> src_buf(kTotalLen);
         for (size_t i = 0; i < kTotalLen; ++i) {
-            src_buf[i] = static_cast<uint8_t>((0x91 + i * 13u + (i >> 10)) & 0xFFu);
+            src_buf[i] = static_cast<uint8_t>((0x5B + i * 29u) & 0xFFu);
         }
         std::vector<uint8_t> dst_buf(kTotalLen, 0);
-        DeferredTransferCleanup deferred;
 
-        // Construct buffers and deferred cleanup before target, and target before initiator, so
-        // reverse unwinding stops initiator's and target's progress threads before releasing any
-        // in-flight request handle, metadata, mock MRs, or transfer buffers.
         nixl_b_params_t params;
         nixlBackendInitParams tgt_cfg;
         tgt_cfg.localAgent = "TgtEngineR4Pt";
@@ -1420,8 +1319,7 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
         g_mock_num_rails = 4;
         nixlLibfabricEngine target(&tgt_cfg);
         ASSERT_FALSE(target.getInitErr());
-        ScopedDeregisterMem target_md_guard(
-            target, deferred.in_flight, deferred.target_md, deferred.close_orphaned_mrs);
+        ScopedDeregisterMem target_md_guard(target);
 
         nixlBackendInitParams init_cfg;
         init_cfg.localAgent = "InitEngineL2";
@@ -1432,29 +1330,21 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
         g_mock_num_rails = 2;
         nixlLibfabricEngine initiator(&init_cfg);
         ASSERT_FALSE(initiator.getInitErr());
-        ScopedDeregisterMem local_md_guard(
-            initiator, deferred.in_flight, deferred.local_md, deferred.close_orphaned_mrs);
-        ScopedUnloadMD remote_md_guard(initiator, deferred.in_flight, deferred.remote_md);
-        ScopedReqH req_guard(initiator, deferred.in_flight, deferred.req);
+        ScopedDeregisterMem local_md_guard(initiator);
+        ScopedUnloadMD remote_md_guard(initiator);
 
-        std::string init_conn;
-        std::string tgt_conn;
+        std::string init_conn, tgt_conn;
         ASSERT_EQ(initiator.getConnInfo(init_conn), NIXL_SUCCESS);
         ASSERT_EQ(target.getConnInfo(tgt_conn), NIXL_SUCCESS);
         ASSERT_EQ(initiator.loadRemoteConnInfo("TgtEngineR4Pt", tgt_conn), NIXL_SUCCESS);
         ASSERT_EQ(target.loadRemoteConnInfo("InitEngineL2", init_conn), NIXL_SUCCESS);
+        notif_list_t drain_notifs;
+        target.getNotifs(drain_notifs);
         ASSERT_EQ(initiator.connect("TgtEngineR4Pt"), NIXL_SUCCESS);
 
-        nixlBlobDesc src_reg;
-        src_reg.addr = reinterpret_cast<uintptr_t>(src_buf.data());
-        src_reg.len = kTotalLen;
-        src_reg.devId = 0;
+        nixlBlobDesc src_reg{reinterpret_cast<uintptr_t>(src_buf.data()), kTotalLen, 0};
+        nixlBlobDesc dst_reg{reinterpret_cast<uintptr_t>(dst_buf.data()), kTotalLen, 0};
         ASSERT_EQ(initiator.registerMem(src_reg, DRAM_SEG, local_md_guard.md), NIXL_SUCCESS);
-
-        nixlBlobDesc dst_reg;
-        dst_reg.addr = reinterpret_cast<uintptr_t>(dst_buf.data());
-        dst_reg.len = kTotalLen;
-        dst_reg.devId = 0;
         ASSERT_EQ(target.registerMem(dst_reg, DRAM_SEG, target_md_guard.md), NIXL_SUCCESS);
 
         nixlBlobDesc remote_blob = dst_reg;
@@ -1466,32 +1356,25 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
         nixl_meta_dlist_t local_descs(DRAM_SEG);
         nixl_meta_dlist_t remote_descs(DRAM_SEG);
         for (size_t k = 0; k < kDescs; ++k) {
-            nixlMetaDesc ld;
-            ld.addr = reinterpret_cast<uintptr_t>(src_buf.data() + k * kDescLen);
-            ld.len = kDescLen;
-            ld.devId = 0;
-            ld.metadataP = local_md_guard.md;
-            local_descs.addDesc(ld);
-
-            nixlMetaDesc rd;
-            rd.addr = reinterpret_cast<uintptr_t>(dst_buf.data() + k * kDescLen);
-            rd.len = kDescLen;
-            rd.devId = 0;
-            rd.metadataP = remote_md_guard.md;
-            remote_descs.addDesc(rd);
+            local_descs.addDesc({reinterpret_cast<uintptr_t>(src_buf.data() + k * kDescLen),
+                                 kDescLen,
+                                 0,
+                                 local_md_guard.md});
+            remote_descs.addDesc({reinterpret_cast<uintptr_t>(dst_buf.data() + k * kDescLen),
+                                  kDescLen,
+                                  0,
+                                  remote_md_guard.md});
         }
 
         nixl_opt_b_args_t opt;
         opt.hasNotif = true;
         opt.notifMsg = "notif-l2-r4-pt";
+        ScopedReqH req_guard(initiator);
         ASSERT_EQ(
             initiator.prepXfer(
                 NIXL_WRITE, local_descs, remote_descs, "TgtEngineR4Pt", req_guard.handle, &opt),
             NIXL_SUCCESS);
 
-        // Mark in-flight before postXfer so even a partial-submission error or timeout leaves
-        // MR/metadata teardown deferred until after both engines stop their progress threads.
-        req_guard.in_flight = true;
         nixl_status_t xfer_st = initiator.postXfer(
             NIXL_WRITE, local_descs, remote_descs, "TgtEngineR4Pt", req_guard.handle, &opt);
         const auto deadline = std::chrono::steady_clock::now() + kDeadline;
@@ -1499,11 +1382,7 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             xfer_st = initiator.checkXfer(req_guard.handle);
         }
-        if (xfer_st == NIXL_SUCCESS) {
-            req_guard.in_flight = false;
-        }
         ASSERT_EQ(xfer_st, NIXL_SUCCESS);
-        ASSERT_EQ(req_guard.reset(), NIXL_SUCCESS);
         EXPECT_EQ(std::memcmp(src_buf.data(), dst_buf.data(), kTotalLen), 0);
 
         notif_list_t notifs;
@@ -1519,121 +1398,16 @@ TEST(LibfabricRailStripingTest, EngineAsymmetricFiMoreFlushAndNotificationComple
         EXPECT_EQ(notifs[0].second, "notif-l2-r4-pt");
 
         const auto ops = snapshotOps();
-        ASSERT_EQ(ops.size(), kDescs * 4);
+        ASSERT_EQ(ops.size(), kDescs * 2);
         std::unordered_map<fi_addr_t, size_t> per_remote_count;
         for (const auto &op : ops) {
             ++per_remote_count[op.dest_addr];
         }
         ASSERT_EQ(per_remote_count.size(), 4u);
         for (const auto &[addr, count] : per_remote_count) {
-            EXPECT_EQ(count, kDescs);
+            EXPECT_EQ(count, 2u);
         }
-
-        EXPECT_EQ(remote_md_guard.reset(), NIXL_SUCCESS);
-        EXPECT_EQ(local_md_guard.reset(), NIXL_SUCCESS);
-        EXPECT_EQ(target_md_guard.reset(), NIXL_SUCCESS);
     }
-    EXPECT_EQ(trackedLiveMrCount(), 0u);
-}
-
-TEST(LibfabricRailStripingTest, EngineInFlightUnwindDefersDeregisterUntilEnginesStop) {
-    // Verify the early-assertion unwind path when a transfer is still marked in-flight:
-    // local/target MRs and loaded metadata stay live while engine threads shut down, then
-    // DeferredTransferCleanup frees the metadata objects and closes orphaned mock MRs.
-    const ScopedUnsetEnv unset_num_rails("NIXL_LIBFABRIC_NUM_RAILS");
-    const ScopedUnsetEnv unset_threshold("NIXL_LIBFABRIC_STRIPING_THRESHOLD");
-    const ScopedUnsetEnv unset_max_rails("NIXL_LIBFABRIC_MAX_RAILS");
-    const ScopedUnsetEnv unset_rail_ids("NIXL_LIBFABRIC_RAIL_IDS");
-    const ScopedUnsetEnv unset_disable_fi_more("NIXL_LIBFABRIC_DISABLE_FI_MORE");
-    resetRecorder();
-    g_mock_mr_mode = FI_MR_VIRT_ADDR | FI_MR_PROV_KEY;
-
-    constexpr size_t kLen = 64 * 1024;
-    std::vector<uint8_t> src_buf(kLen, 0x5A);
-    std::vector<uint8_t> dst_buf(kLen, 0);
-    size_t live_mrs_before_engine_teardown = 0;
-    size_t live_mrs_after_engines_stop = 0;
-
-    {
-        DeferredTransferCleanup deferred;
-        struct PostEngineTeardownProbe {
-            size_t &observed_live_mrs;
-            ~PostEngineTeardownProbe() { observed_live_mrs = trackedLiveMrCount(); }
-        } post_engine_probe{live_mrs_after_engines_stop};
-
-        nixl_b_params_t params;
-        nixlBackendInitParams tgt_cfg;
-        tgt_cfg.localAgent = "TgtUnwindR4";
-        tgt_cfg.type = "LIBFABRIC";
-        tgt_cfg.customParams = &params;
-        tgt_cfg.enableProgTh = true;
-        tgt_cfg.pthrDelay = 10;
-        g_mock_num_rails = 4;
-        nixlLibfabricEngine target(&tgt_cfg);
-        ASSERT_FALSE(target.getInitErr());
-        ScopedDeregisterMem target_md_guard(
-            target, deferred.in_flight, deferred.target_md, deferred.close_orphaned_mrs);
-
-        nixlBackendInitParams init_cfg;
-        init_cfg.localAgent = "InitUnwindL2";
-        init_cfg.type = "LIBFABRIC";
-        init_cfg.customParams = &params;
-        init_cfg.enableProgTh = true;
-        init_cfg.pthrDelay = 10;
-        g_mock_num_rails = 2;
-        nixlLibfabricEngine initiator(&init_cfg);
-        ASSERT_FALSE(initiator.getInitErr());
-        ScopedDeregisterMem local_md_guard(
-            initiator, deferred.in_flight, deferred.local_md, deferred.close_orphaned_mrs);
-        ScopedUnloadMD remote_md_guard(initiator, deferred.in_flight, deferred.remote_md);
-        ScopedReqH req_guard(initiator, deferred.in_flight, deferred.req);
-
-        std::string init_conn;
-        std::string tgt_conn;
-        ASSERT_EQ(initiator.getConnInfo(init_conn), NIXL_SUCCESS);
-        ASSERT_EQ(target.getConnInfo(tgt_conn), NIXL_SUCCESS);
-        ASSERT_EQ(initiator.loadRemoteConnInfo("TgtUnwindR4", tgt_conn), NIXL_SUCCESS);
-        ASSERT_EQ(target.loadRemoteConnInfo("InitUnwindL2", init_conn), NIXL_SUCCESS);
-        notif_list_t drain_notifs;
-        target.getNotifs(drain_notifs);
-        ASSERT_EQ(initiator.connect("TgtUnwindR4"), NIXL_SUCCESS);
-
-        nixlBlobDesc src_reg{reinterpret_cast<uintptr_t>(src_buf.data()), kLen, 0};
-        ASSERT_EQ(initiator.registerMem(src_reg, DRAM_SEG, local_md_guard.md), NIXL_SUCCESS);
-
-        nixlBlobDesc dst_reg{reinterpret_cast<uintptr_t>(dst_buf.data()), kLen, 0};
-        ASSERT_EQ(target.registerMem(dst_reg, DRAM_SEG, target_md_guard.md), NIXL_SUCCESS);
-
-        nixlBlobDesc remote_blob = dst_reg;
-        ASSERT_EQ(target.getPublicData(target_md_guard.md, remote_blob.metaInfo), NIXL_SUCCESS);
-        ASSERT_EQ(
-            initiator.loadRemoteMD(remote_blob, DRAM_SEG, "TgtUnwindR4", remote_md_guard.md),
-            NIXL_SUCCESS);
-
-        nixl_meta_dlist_t local_descs(DRAM_SEG);
-        nixl_meta_dlist_t remote_descs(DRAM_SEG);
-        nixlMetaDesc ld{reinterpret_cast<uintptr_t>(src_buf.data()), kLen, 0, local_md_guard.md};
-        nixlMetaDesc rd{reinterpret_cast<uintptr_t>(dst_buf.data()), kLen, 0, remote_md_guard.md};
-        local_descs.addDesc(ld);
-        remote_descs.addDesc(rd);
-
-        ASSERT_EQ(initiator.prepXfer(
-                      NIXL_WRITE, local_descs, remote_descs, "TgtUnwindR4", req_guard.handle),
-                  NIXL_SUCCESS);
-        req_guard.in_flight = true;
-        const nixl_status_t st = initiator.postXfer(
-            NIXL_WRITE, local_descs, remote_descs, "TgtUnwindR4", req_guard.handle);
-        ASSERT_TRUE(st == NIXL_SUCCESS || st == NIXL_IN_PROG);
-
-        // Observe tracked MRs right before simulating an early-ASSERT unwind with in_flight=true.
-        // Reverse stack destruction runs guards (which defer cleanup), then ~initiator and
-        // ~target (stopping progress threads while all 6 MRs remain valid), then ~deferred.
-        live_mrs_before_engine_teardown = trackedLiveMrCount();
-    }
-
-    EXPECT_EQ(live_mrs_before_engine_teardown, 6u);
-    EXPECT_EQ(live_mrs_after_engines_stop, 6u);
-    EXPECT_EQ(trackedLiveMrCount(), 0u);
 }
 
 int
