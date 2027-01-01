@@ -60,6 +60,12 @@ nixlCompletionMonitor::waitAll(std::vector<nixlXferCompletion> &completions,
 }
 
 nixlCompletionMonitor::impl::~impl() {
+    {
+        // A pending send still holds this monitor as its callback.
+        const std::lock_guard lock(notifMutex_);
+        NIXL_ASSERT_ALWAYS(readyNotifs_.size() == attachedNotifs_)
+            << "Completion monitor destroyed with pending notifications";
+    }
     for (nixlXferReqH *req : handles_) {
         req->clearMonitor();
     }
@@ -98,8 +104,14 @@ nixlCompletionMonitor::impl::waitUntil(std::vector<nixlXferCompletion> &completi
             }
             // Keep partial waitAll results available to the next wait or event loop.
             if (!completions.empty()) {
+                const std::lock_guard lock(notifMutex_);
                 for (const auto &completion : completions) {
-                    completion.req->setMonitor(this);
+                    if (completion.req != nullptr) {
+                        completion.req->setMonitor(this);
+                    } else {
+                        readyNotifs_.push_back(completion.status);
+                        ++attachedNotifs_;
+                    }
                 }
                 completions.clear();
                 if (ret < 0) {
@@ -126,7 +138,16 @@ nixlCompletionMonitor::impl::waitUntil(std::vector<nixlXferCompletion> &completi
             return true;
         });
 
-        if (handles_.empty() || (any && !completions.empty())) {
+        if (attachedNotifs_ != 0) {
+            const std::lock_guard lock(notifMutex_);
+            for (const nixl_status_t status : readyNotifs_) {
+                completions.push_back({nullptr, status});
+            }
+            attachedNotifs_ -= readyNotifs_.size();
+            readyNotifs_.clear();
+        }
+
+        if ((handles_.empty() && attachedNotifs_ == 0) || (any && !completions.empty())) {
             return NIXL_SUCCESS;
         }
 

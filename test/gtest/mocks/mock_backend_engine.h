@@ -116,6 +116,10 @@ public:
                              nixlBackendMD *&output) override;
   nixl_status_t loadLocalMD(nixlBackendMD *input, nixlBackendMD *&output);
   nixl_status_t getNotifs(notif_list_t &notif_list) override;
+  nixl_status_t
+  genNotif(const std::string &remote_agent,
+           const std::string &msg,
+           const nixl_opt_b_args_t *opt_args) const override;
   nixl_status_t genNotif(const std::string &remote_agent,
                          const std::string &msg) const override;
 

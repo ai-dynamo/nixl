@@ -21,6 +21,7 @@
 #include <span>
 #include <cstdint>
 #include <cstring>
+#include <list>
 #include <memory>
 #include <atomic>
 #include <chrono>
@@ -33,6 +34,7 @@
 
 #include "mem_list.h"
 #include "rkey.h"
+#include "ucx_notif_sends.h"
 #include "ucx_utils.h"
 #include "memory_policy.h"
 
@@ -199,6 +201,10 @@ public:
     getNotifs(notif_list_t &notif_list) override;
     nixl_status_t
     genNotif(const std::string &remote_agent, const std::string &msg) const override;
+    nixl_status_t
+    genNotif(const std::string &remote_agent,
+             const std::string &msg,
+             const nixl_opt_b_args_t *opt_args) const override;
 
     nixl_status_t
     prepMemView(const nixl_remote_meta_dlist_t &,
@@ -294,13 +300,23 @@ private:
               size_t length,
               const ucp_am_recv_param_t *param);
 
+    static void
+    notifRecvCb(void *request, ucs_status_t status, size_t length, void *user_data);
+
+    void
+    startNotifRecv(void *data_desc, size_t length);
+
+    void
+    handleNotif(const std::string &payload);
+
     [[nodiscard]] std::string
     buildNotif(const std::string &msg, const nixlBackendPostTrace &trace = {}) const;
 
     nixl_status_t
     notifSendPriv(const std::string &remote_agent,
                   const std::string &msg,
-                  const nixlUcxEp &ep) const;
+                  uint32_t flags,
+                  nixlBackendReqCallback *callback = nullptr) const;
 
     ucx_connection_ptr_t
     getConnection(const std::string &remote_agent) const;
@@ -325,8 +341,22 @@ private:
     [[nodiscard]] std::optional<size_t>
     getWorkerIdFromOptArgs(const nixl_opt_b_args_t &opt_args) const noexcept;
 
+    // A notification whose data the receiver fetches
+    struct notifRecv {
+        nixlUcxEngine *engine;
+        std::string payload;
+        std::list<notifRecv>::iterator self;
+
+        void
+        finish(ucs_status_t status);
+    };
+
     /* UCX data */
     const std::optional<ucs_memory_type_t> requiredDeviceType_;
+    // Used only by callbacks of the first worker, which UCX serializes.
+    // Declared before the workers, since UCX may write into the payloads until they are destroyed.
+    std::list<notifRecv> notifRecvs_;
+    mutable nixl::ucx::notifSends notifSends_;
     std::unique_ptr<nixlUcxContext> uc;
     std::vector<std::unique_ptr<nixlUcxWorker>> workers_;
     size_t numSharedWorkers_;

@@ -40,6 +40,10 @@ class nixlAgent;
  *        A monitor must not be used concurrently: one thread posts, waits for and releases
  *        its requests. It must outlive the requests posted with it until they are released.
  *
+ *        Each accepted genNotif() with this monitor counts as a request.
+ *        Completions may arrive in any order.
+ *        Keep the monitor alive until a wait has returned each one.
+ *
  *        A wait that returns an error, also when a signal interrupts it, leaves completions
  *        empty and all its requests attached.
  */

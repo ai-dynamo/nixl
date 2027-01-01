@@ -127,6 +127,9 @@ must prevent reuse of the request until the callback returns.
 
 * getNotifs(): Gets notifications received from remote agents (or local in case of loopback). The output is a map from remote agent name to a list (vector) of notifications, in the form of byte array.
 * genNotif(): Generates a notification to a remote agent, used for control or dummy notifications.
+  For monitored sends, implement `genNotif(remote_agent, msg, opt_args)`.
+  If returning `NIXL_IN_PROG`, copy the pointer in `opt_args->callback` and call `completed(status)`
+  exactly once by teardown. Core reports immediate success. Rejections produce no completion.
 
 Backends that advertise `NOTIF_CALLBACK` call `deliverNotif(remote_agent, message)` when
 they receive a notification. If it returns false, the backend queues the original notification
@@ -323,6 +326,11 @@ The agent will iterate over all the backends that support notification, and call
 ### Generate notification:
 
 If a backend is provided by the user, the agent will call **genNotif** from the SB API of that backend engine. Otherwise, it will look for a backend that is available locally and remotely and also supports notifications. If more than one candidate is found, it will choose the first one, or use a preference list.
+
+With `nixl_opt_args_t::monitor`, the agent skips backends that lack `COMPLETION` or return
+`NIXL_ERR_NOT_SUPPORTED`. UCX uses RNDV for monitored sends and requires a sender progress
+thread and peer progress. Local invalidation reports
+`NIXL_ERR_CANCELED` for pending sends. Peer failure reports `NIXL_ERR_REMOTE_DISCONNECT`.
 
 ### Destructor:
 

@@ -1360,6 +1360,29 @@ nixlAgent::deregisterNotifCallback(std::string_view prefix) noexcept {
     return data->notifDispatcher_.remove(prefix);
 }
 
+namespace {
+
+// The default backends, or the ones of extra_params that support notifications, stored in selected
+[[nodiscard]] const backend_list_t &
+getNotifBackends(const backend_list_t &defaults,
+                 const nixl_opt_args_t *extra_params,
+                 backend_list_t &selected) {
+    if (!extra_params || extra_params->backends.empty()) {
+        return defaults;
+    }
+
+    selected.reserve(extra_params->backends.size());
+    for (const auto *handle : extra_params->backends) {
+        auto *engine = handle->getEngine();
+        if (engine->supportsNotif()) {
+            selected.push_back(engine);
+        }
+    }
+    return selected;
+}
+
+} // namespace
+
 nixl_status_t
 nixlAgent::getNotifs(nixl_notifs_t &notif_map,
                      const nixl_opt_args_t* extra_params) {
@@ -1367,34 +1390,21 @@ nixlAgent::getNotifs(nixl_notifs_t &notif_map,
 
     notif_list_t bknd_notif_list;
     nixl_status_t   ret, bad_ret=NIXL_SUCCESS;
-    backend_list_t* backend_list;
     bool notified = false;
 
     NIXL_LOCK_GUARD(data->lock);
-    if (!extra_params || extra_params->backends.size() == 0) {
-        backend_list = &data->notifEngines;
-        if (backend_list->empty()) {
-            NIXL_ERROR_FUNC << "no backends support notifications";
-            return NIXL_ERR_BACKEND;
-        }
-    } else {
-        backend_list = new backend_list_t();
-        for (auto & elm : extra_params->backends)
-            if (elm->getEngine()->supportsNotif()) {
-                backend_list->push_back(elm->getEngine());
-            }
-
-        if (backend_list->empty()) {
-            NIXL_ERROR_FUNC << "none of specified backends support notifications";
-            delete backend_list;
-            return NIXL_ERR_BACKEND;
-        }
+    backend_list_t selected;
+    const backend_list_t &backend_list =
+        getNotifBackends(data->notifEngines, extra_params, selected);
+    if (backend_list.empty()) {
+        NIXL_ERROR_FUNC << "no specified or potential backend supports notifications";
+        return NIXL_ERR_BACKEND;
     }
 
     // Doing best effort, if any backend errors out we return
     // error but proceed with the rest. We can add metadata about
     // the backend to the msg, but user could put it themselves.
-    for (auto & eng: *backend_list) {
+    for (auto &eng : backend_list) {
         bknd_notif_list.clear();
         ret = eng->getNotifs(bknd_notif_list);
         if (ret < 0) {
@@ -1415,9 +1425,6 @@ nixlAgent::getNotifs(nixl_notifs_t &notif_map,
         }
     }
 
-    if (extra_params && extra_params->backends.size() > 0)
-        delete backend_list;
-
     if (notified) {
         NIXL_TRACE_EMIT_SPAN(data->tracer(), Record::GetNotifs, trace_start);
     }
@@ -1436,59 +1443,71 @@ nixlAgent::genNotif(const std::string &remote_agent,
                            Record::GenNotif,
                            {AttributeKey::RemoteAgent, remote_agent});
 
-    backend_list_t backend_list_value;
-    backend_list_t *backend_list;
-    nixl_status_t ret;
-
-    if (!extra_params || extra_params->backends.empty()) {
-        backend_list = &data->notifEngines;
-    } else {
-        backend_list = &backend_list_value;
-        for (auto &elm : extra_params->backends) {
-            if (elm->getEngine()->supportsNotif()) {
-                backend_list->push_back(elm->getEngine());
-            }
-        }
-    }
-
-    if (backend_list->empty()) {
+    backend_list_t selected;
+    const backend_list_t &backend_list =
+        getNotifBackends(data->notifEngines, extra_params, selected);
+    if (backend_list.empty()) {
         NIXL_ERROR_FUNC << "no specified or potential backend supports notifications";
         return NIXL_ERR_BACKEND;
     }
 
+    auto *const monitor =
+        extra_params ? nixlCompletionMonitor::impl::get(extra_params->monitor) : nullptr;
+    if ((monitor != nullptr) && (&monitor->agent() != this)) {
+        NIXL_ERROR_FUNC << "completion monitor belongs to a different agent";
+        return NIXL_ERR_INVALID_PARAM;
+    }
+
+    const auto send = [&](const nixlBackendEngine &eng) {
+        if (monitor == nullptr) {
+            return eng.genNotif(remote_agent, msg);
+        }
+        if (!eng.supportsCapability(nixl_backend_capability_t::COMPLETION)) {
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
+        nixl_opt_b_args_t opt_args;
+        opt_args.callback = monitor;
+        const nixl_status_t status = eng.genNotif(remote_agent, msg, &opt_args);
+        if (status < 0) {
+            return status;
+        }
+        monitor->attachNotif(status);
+        return NIXL_SUCCESS;
+    };
+
     NIXL_SHARED_LOCK_GUARD(data->lock);
 
-    if (data->name_ == remote_agent) {
-        for (const auto &eng : *backend_list) {
-            if (eng->supportsLocal()) {
-                ret = eng->genNotif(remote_agent, msg);
-                if (ret < 0) {
-                    NIXL_ERROR_FUNC << "backend '" << eng->getType() << "' returned error status "
-                                    << ret << " while sending intra-agent notifications";
-                }
-                return ret;
-            }
-        }
-        NIXL_ERROR_FUNC << "no specified or potential backend can send intra-agent notifications";
-        return NIXL_ERR_NOT_FOUND;
-    }
+    const bool local = data->name_ == remote_agent;
     const auto iter = data->remoteBackends_.find(remote_agent);
+    bool skipped = false;
 
-    if (iter != data->remoteBackends_.end()) {
-        for (const auto &eng : *backend_list) {
-            if (iter->second.count(eng->getType()) != 0) {
-                ret = eng->genNotif(remote_agent, msg);
-                if (ret < 0) {
-                    NIXL_ERROR_FUNC << "backend '" << eng->getType() << "' returned error status "
-                                    << ret << " while sending notification to agent '"
-                                    << remote_agent << "'";
-                }
-                return ret;
-            }
+    for (const auto &eng : backend_list) {
+        const bool candidate = local ?
+            eng->supportsLocal() :
+            (iter != data->remoteBackends_.end()) && (iter->second.count(eng->getType()) != 0);
+        if (!candidate) {
+            continue;
         }
+
+        const nixl_status_t ret = send(*eng);
+        if ((monitor != nullptr) && (ret == NIXL_ERR_NOT_SUPPORTED)) {
+            skipped = true;
+            continue;
+        }
+        if (ret < 0) {
+            NIXL_ERROR_FUNC << "backend '" << eng->getType() << "' returned error status " << ret
+                            << " while sending notification to agent '" << remote_agent << "'";
+        }
+        return ret;
     }
 
-    NIXL_ERROR_FUNC << "no specified or potential backend could send the inter-agent notifications";
+    if (skipped) {
+        NIXL_ERROR_FUNC << "no specified or potential backend supports monitored notifications";
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
+
+    NIXL_ERROR_FUNC << "no specified or potential backend can send notifications to agent '"
+                    << remote_agent << "'";
     return NIXL_ERR_NOT_FOUND;
 }
 

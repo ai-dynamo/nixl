@@ -162,6 +162,12 @@ public:
                 (const std::string &remote_agent, const std::string &msg),
                 (const, override));
     MOCK_METHOD(nixl_status_t,
+                genNotif,
+                (const std::string &remote_agent,
+                 const std::string &msg,
+                 const nixl_opt_b_args_t *opt_args),
+                (const, override));
+    MOCK_METHOD(nixl_status_t,
                 queryMem,
                 (const nixl_reg_dlist_t &descs, std::vector<nixl_query_resp_t> &resp),
                 (const, override));

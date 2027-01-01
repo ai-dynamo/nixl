@@ -1467,7 +1467,7 @@ namespace agent {
         const nixlBackendTraceSink *sink = traceSink();
         ASSERT_NE(sink, nullptr);
         std::optional<nixl::trace::TraceIdentity> sent;
-        EXPECT_CALL(engine, genNotif)
+        EXPECT_CALL(engine, genNotif(testing::_, testing::_))
             .WillOnce(testing::Invoke([&sent, sink](const std::string &, const std::string &) {
                 if (const nixl::trace::TraceIdentity *identity = sink->currentIdentity()) {
                     sent = *identity;
@@ -1496,7 +1496,7 @@ namespace agent {
         const nixlBackendTraceSink *sink = traceSink();
         ASSERT_NE(sink, nullptr);
         bool sampled = true;
-        EXPECT_CALL(engine, genNotif)
+        EXPECT_CALL(engine, genNotif(testing::_, testing::_))
             .WillOnce(testing::Invoke([&sampled, sink](const std::string &, const std::string &) {
                 const nixl::trace::TraceIdentity *identity = sink->currentIdentity();
                 sampled = (identity != nullptr) && identity->context.sampled();
@@ -1514,7 +1514,7 @@ namespace agent {
         const nixlBackendTraceSink *sink = traceSink();
         ASSERT_NE(sink, nullptr);
         bool scoped = true;
-        EXPECT_CALL(engine, genNotif)
+        EXPECT_CALL(engine, genNotif(testing::_, testing::_))
             .WillOnce(testing::Invoke([&scoped, sink](const std::string &, const std::string &) {
                 scoped = sink->currentIdentity() != nullptr;
                 return NIXL_SUCCESS;

@@ -16,7 +16,9 @@
 agent_unit_test_dep = declare_dependency(
     sources: [
         '../../mocks/gmock_engine.cpp',
+        '../../mocks/mock_backend_engine.cpp',
         'agent.cpp',
+        'notif_monitor.cpp',
     ],
     include_directories: [nixl_inc_dirs, gtest_inc_dirs],
     compile_args: ['-DBUILD_DIR="' + meson.project_build_root() + '"'],

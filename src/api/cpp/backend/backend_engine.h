@@ -291,6 +291,13 @@ class nixlBackendEngine {
             return notImplemented(nixl_backend_capability_t::NOTIF, __func__);
         }
 
+        // Generates a notification that reports its send to opt_args->callback.
+        // The agent calls it only for backends with the COMPLETION capability.
+        virtual nixl_status_t
+        genNotif(const std::string &, const std::string &, const nixl_opt_b_args_t *) const {
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
+
 
         // *** Optional virtual methods that are good to be implemented in any backend *** //
 
