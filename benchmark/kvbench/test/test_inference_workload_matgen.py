@@ -39,3 +39,27 @@ def test_prefill_delay_adds_independent_requests(tmp_path, monkeypatch):
     expected = pytest.approx(18.0 + 28.5)
     if delay != expected:
         pytest.fail(f"Expected prefill delay {expected} s, got {delay} s")
+
+
+def test_streamed_patterns_rotate_senders(tmp_path):
+    worker = matgen.WorkerConfig(tp=1)
+    matgen.main(
+        num_user_requests=3,
+        task_config=matgen.TaskConfig(batch_size=1, min_isl=3, max_isl=3),
+        num_prefill_gpus=2,
+        num_decode_gpus=1,
+        prefill_worker_config=worker,
+        decode_worker_config=worker,
+        model_config=matgen.ModelConfig(hidden_size=4, num_layers=1),
+        results_dir=tmp_path,
+        prefix_hit_rate=0.5,
+    )
+    workload = yaml.safe_load((tmp_path / "metadata.yaml").read_text())
+    patterns = workload["traffic_patterns"]
+    assert len(patterns) == 3
+    for pattern, sender in zip(patterns, (0, 1, 0)):
+        rows = ["0 0 0"] * 3
+        rows[sender] = "0 0 48B"
+        storage = "24B 0 0" if sender == 0 else "0 24B 0"
+        lines = (tmp_path / pattern["tp_file"]).read_text().splitlines()
+        assert lines == ["[rdma]", *rows, "", "[read]", storage, "", "[write]", storage]
