@@ -120,6 +120,17 @@ adjacent pairs may be merged and produce one larger frame. To read pairs back in
 a different grouping than they were written, for example a subset of stored KV-cache blocks, set
 `skipDescMerge = true` on both WRITE and READ.
 
+For native C++ descriptor tracking, set `opts.trackFlags` to select successes, errors, or
+both and poll with `getXferStatus(request, events)`. A successful WRITE event carries the
+measured encoded extent in `nixl_xfer_entry_event_t::bytes`. READ and error
+events carry no encoded size. Native transfer telemetry counts descriptor bytes. Use the
+WRITE event for the encoded extent.
+
+An error event can arrive while the request is still `NIXL_IN_PROG`. Continue polling to
+a terminal status before releasing the request or reusing its buffers. A valid nonzero
+`trackFlags` disables merging in native `makeXferReq()` and preserves the selected pair indices.
+Set `skipDescMerge` when you need independent frames on an untracked prepared request.
+
 Keep the application buffers and any borrowed stream alive while requests are in progress.
 Progress an accepted request with `getXferStatus`. If `releaseXferReq` returns
 `NIXL_ERR_REPOST_ACTIVE`, finish the transfer and release the same handle. A recoverable CUDA

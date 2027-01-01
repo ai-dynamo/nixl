@@ -77,6 +77,7 @@ GMockBackendEngine::setOptionalDefaults() {
     ON_CALL(*this, prepMemView(A<const nixl_meta_dlist_t &>(), _, _))
         .WillByDefault(Return(NIXL_ERR_NOT_SUPPORTED));
     ON_CALL(*this, queryMem(_, _)).WillByDefault(Return(NIXL_ERR_NOT_SUPPORTED));
+    ON_CALL(*this, checkXferEvents(_, _)).WillByDefault(Return(NIXL_ERR_NOT_SUPPORTED));
     ON_CALL(*this, estimateXferCost(_, _, _, _, _, _, _, _, _))
         .WillByDefault(Return(NIXL_ERR_NOT_SUPPORTED));
     ON_CALL(*this, capabilities()).WillByDefault(Return(nixl_backend_capability_t::NOTIF));

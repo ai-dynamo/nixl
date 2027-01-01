@@ -37,6 +37,8 @@ namespace py = pybind11;
 
 typedef std::map<std::string, std::vector<py::bytes>> nixl_py_notifs_t;
 
+PYBIND11_MAKE_OPAQUE(nixl_xfer_entry_events_t);
+
 class nixlNotPostedError : public std::runtime_error {
 public:
     nixlNotPostedError(const char *what) : runtime_error(what) {}
@@ -101,7 +103,7 @@ void
 throw_nixl_exception(const nixl_status_t &status) {
     switch (status) {
     case NIXL_IN_PROG:
-        return; // not an error
+        return; // not an error (in progress)
     case NIXL_SUCCESS:
         return; // not an error
     case NIXL_ERR_NOT_POSTED:
@@ -374,7 +376,14 @@ PYBIND11_MODULE(_bindings, m) {
         .value("NIXL_ERR_REPOST_ACTIVE", NIXL_ERR_REPOST_ACTIVE)
         .value("NIXL_ERR_UNKNOWN", NIXL_ERR_UNKNOWN)
         .value("NIXL_ERR_NOT_SUPPORTED", NIXL_ERR_NOT_SUPPORTED)
+        .value("NIXL_ERR_REMOTE_DISCONNECT", NIXL_ERR_REMOTE_DISCONNECT)
+        .value("NIXL_ERR_CANCELED", NIXL_ERR_CANCELED)
+        .value("NIXL_ERR_NO_TELEMETRY", NIXL_ERR_NO_TELEMETRY)
         .export_values();
+
+    m.attr("NIXL_XFER_TRACK_ERRORS") = py::int_(static_cast<uint32_t>(NIXL_XFER_TRACK_ERRORS));
+    m.attr("NIXL_XFER_TRACK_SUCCESSES") =
+        py::int_(static_cast<uint32_t>(NIXL_XFER_TRACK_SUCCESSES));
 
     py::class_<nixl_xfer_telem_t>(m, "nixlXferTelemetry")
         .def(py::init<>())
@@ -397,6 +406,37 @@ PYBIND11_MODULE(_bindings, m) {
         .def_readonly("execution", &nixl_xfer_trace_info_t::execution)
         .def_readonly("traceparent", &nixl_xfer_trace_info_t::traceparent);
 
+    py::class_<nixl_xfer_entry_events_t>(
+        m,
+        "nixlXferEntryEvents",
+        "Reusable container for per-entry transfer events. "
+        "Create once, pass to getXferStatus each poll to avoid allocation.")
+        .def(py::init<>())
+        .def("clear", &nixl_xfer_entry_events_t::clear)
+        .def("__len__", &nixl_xfer_entry_events_t::size)
+        .def("__getitem__",
+             [](const nixl_xfer_entry_events_t &v, size_t i) {
+                 const auto &e = v.at(i);
+                 return py::make_tuple(e.index, static_cast<int>(e.status));
+             })
+        .def("__iter__",
+             [](const nixl_xfer_entry_events_t &v) -> py::iterator {
+                 py::list result;
+                 for (const auto &e : v) {
+                     result.append(py::make_tuple(e.index, static_cast<int>(e.status)));
+                 }
+                 return py::iter(result);
+             })
+        .def(
+            "to_list",
+            [](const nixl_xfer_entry_events_t &v) {
+                py::list result;
+                for (const auto &e : v) {
+                    result.append(py::make_tuple(e.index, static_cast<int>(e.status)));
+                }
+                return result;
+            },
+            "Convert to a Python list of (index, status) tuples");
 
     py::register_exception<nixlNotPostedError>(m, "nixlNotPostedError");
     py::register_exception<nixlInvalidParamError>(m, "nixlInvalidParamError");
@@ -883,7 +923,8 @@ PYBIND11_MODULE(_bindings, m) {
                bool skip_desc_merge,
                const std::string &trace_context,
                const std::string &trace_baggage,
-               const py::bytes &custom_param) -> uintptr_t {
+               const py::bytes &custom_param,
+               uint32_t track_flags) -> uintptr_t {
                 nixlXferReqH *handle = nullptr;
                 nixl_opt_args_t extra_params;
                 extra_params.customParam = static_cast<std::string>(custom_param);
@@ -902,6 +943,7 @@ PYBIND11_MODULE(_bindings, m) {
                 extra_params.skipDescMerge = skip_desc_merge;
                 extra_params.trace.context = trace_context;
                 extra_params.trace.baggage = trace_baggage;
+                extra_params.trackFlags = track_flags;
                 std::vector<int> local_indices_vec;
                 std::vector<int> remote_indices_vec;
 
@@ -956,11 +998,12 @@ PYBIND11_MODULE(_bindings, m) {
             py::arg("remote_indices"),
             py::arg("notif_msg") = std::string(""),
             py::arg("backend") = std::vector<uintptr_t>({}),
-            py::arg("skip_desc_merg") = false,
+            py::arg("skip_desc_merge") = false,
             py::arg("trace_context") = std::string(""),
             py::arg("trace_baggage") = std::string(""),
             py::kw_only(),
-            py::arg("custom_param") = py::bytes())
+            py::arg("custom_param") = py::bytes(),
+            py::arg("track_flags") = 0)
         .def(
             "createXferReq",
             [](nixlAgent &agent,
@@ -972,7 +1015,8 @@ PYBIND11_MODULE(_bindings, m) {
                const std::vector<uintptr_t> &backends,
                const std::string &trace_context,
                const std::string &trace_baggage,
-               const py::bytes &custom_param) -> uintptr_t {
+               const py::bytes &custom_param,
+               uint32_t track_flags) -> uintptr_t {
                 nixlXferReqH *handle = nullptr;
                 nixl_opt_args_t extra_params;
                 extra_params.customParam = static_cast<std::string>(custom_param);
@@ -985,6 +1029,7 @@ PYBIND11_MODULE(_bindings, m) {
                 }
                 extra_params.trace.context = trace_context;
                 extra_params.trace.baggage = trace_baggage;
+                extra_params.trackFlags = track_flags;
                 py::gil_scoped_release release;
                 throw_nixl_exception(agent.createXferReq(
                     operation, local_descs, remote_descs, remote_agent, handle, &extra_params));
@@ -999,7 +1044,8 @@ PYBIND11_MODULE(_bindings, m) {
             py::arg("trace_context") = std::string(""),
             py::arg("trace_baggage") = std::string(""),
             py::kw_only(),
-            py::arg("custom_param") = py::bytes())
+            py::arg("custom_param") = py::bytes(),
+            py::arg("track_flags") = 0)
         .def(
             "estimateXferCost",
             [](nixlAgent &agent, uintptr_t reqh) -> std::tuple<int64_t, int64_t, int> {
@@ -1047,11 +1093,44 @@ PYBIND11_MODULE(_bindings, m) {
         .def(
             "getXferStatus",
             [](nixlAgent &agent, uintptr_t reqh) -> nixl_status_t {
-                nixl_status_t ret = agent.getXferStatus((nixlXferReqH *)reqh);
+                nixl_status_t ret;
+                {
+                    py::gil_scoped_release release;
+                    ret = agent.getXferStatus((nixlXferReqH *)reqh);
+                }
                 throw_nixl_exception(ret);
                 return ret;
             },
-            py::call_guard<py::gil_scoped_release>())
+            py::arg("reqh"),
+            R"pbdoc(
+                Get aggregate transfer status. Raises an exception on error.
+                Returns NIXL_SUCCESS when complete or NIXL_IN_PROG while running.
+            )pbdoc")
+        .def(
+            "getXferStatus",
+            [](nixlAgent &agent,
+               uintptr_t reqh,
+               nixl_xfer_entry_events_t &events) -> nixl_status_t {
+                nixl_xfer_entry_events_t batch;
+                nixl_status_t ret;
+                {
+                    py::gil_scoped_release release;
+                    ret = agent.getXferStatus((nixlXferReqH *)reqh, batch);
+                }
+                events.insert(events.end(), batch.begin(), batch.end());
+                return ret;
+            },
+            py::arg("reqh"),
+            py::arg("events"),
+            R"pbdoc(
+                Get transfer status with per-entry events. Returns
+                a nixl_status_t so the caller can inspect per-entry (index, status) pairs
+                even when the overall status indicates partial failure.
+                NIXL_SUCCESS: complete, no errors.
+                NIXL_IN_PROG: still running; poll again.
+                Other negative values indicate a transfer or polling error.
+                Requires trackFlags != 0.
+            )pbdoc")
         .def(
             "getXferTelemetry",
             [](nixlAgent &agent, uintptr_t reqh) -> nixl_xfer_telem_t {
