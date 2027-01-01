@@ -26,6 +26,7 @@ ARG NIXL_INSTALL_DIR
 ARG PRE_INSTALLED_ENV
 ARG PRE_INSTALLED_NIXL_ENV
 ARG PRE_INSTALLED_UCX_ENV
+# Moving branch: change the date to rebuild the cached CI image with its latest commit (2026-12-30)
 ARG UCX_VERSION=v1.24.x
 # Optional vLLM Elastic EP environment.
 ARG BUILD_VLLM_ELASTIC_TEST=false

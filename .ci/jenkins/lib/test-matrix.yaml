@@ -44,7 +44,6 @@ credentials:
 env:
   ARTIFACTORY_PATH: /sw-nbu-swx-nixl-docker-local/ci
   NIXL_INSTALL_DIR: /opt/nixl
-  NIXL_BUILD_DIR: nixl_build
   SLURM_NODES: 1
   SLURM_PARTITION: mizu
   SLURM_HEAD_NODE: scctl
@@ -58,7 +57,10 @@ env:
   STORAGE_DRIVER: overlay
   # Auto-derived and patched by cidemo-init.sh at CI time from the CI source files;
   # the "CI_MANAGED" placeholder must not be hand-edited.
-  CI_IMAGE_TAG: "CI_MANAGED"
+  CI_BASE_TAG: "CI_MANAGED"
+  CI_BUILD_HELPER_TAG: "CI_MANAGED"
+  CI_SLURM_HELPER_TAG: "CI_MANAGED"
+  CI_TEST_IMAGE_TAG: "CI_MANAGED"
   ENROOT_MOUNT_PATH: "/enroot_images"  # NFS mount on mizu nodes; on failure the container is exported here as <containerName>.sqsh
   ENROOT_DATA_PATH: "/enroot-data/enroot-data-148069/user-148069"  # svc-nixl user on mizu nodes
 
@@ -83,19 +85,19 @@ runs_on_dockers:
   - {
      file: '.ci/dockerfiles/Dockerfile.base',
      name: 'nixl-ci-gpu-base',
-     tag: "${CI_IMAGE_TAG}",
+     tag: "${CI_BASE_TAG}",
      build_args: '--build-arg NIXL_INSTALL_DIR=${NIXL_INSTALL_DIR}  --build-arg PRE_INSTALLED_UCX_ENV=true --build-arg PRE_INSTALLED_NIXL_ENV=true --build-arg ARCH=${arch} --pull --no-cache --secret id=ghconfig,src=/tmp/ghconfig',
      credentialsId: 'svc-nixl-github-read-only-token'
     }
   - {
      file: '.ci/dockerfiles/Dockerfile.build_helper',
      name: 'build_helper',
-     tag: "${CI_IMAGE_TAG}"
+     tag: "${CI_BUILD_HELPER_TAG}"
     }
   - {
      file: '.ci/dockerfiles/Dockerfile.slurm_helper',
      name: 'slurm_helper',
-     tag: "${CI_IMAGE_TAG}",
+     tag: "${CI_SLURM_HELPER_TAG}",
      limits: "{memory: 2Gi, cpu: 1000m}",
      requests: "{memory: 2Gi, cpu: 1000m}"
     }
@@ -116,35 +118,7 @@ steps:
       - 'svc-nixl-il-artifactory-token'
       - 'svc-nixl-github-read-only-token'
     parallel: false
-    run: |
-      set -x
-      # github.com credential for build.sh's clones, incl. meson's [wrap-git] subprojects ("ghconfig" build secret).
-      (. .ci/scripts/common.sh && write_github_gitconfig /tmp/ghconfig)
-      # Pass UCX_VERSION only when UCX_VER is set (e.g. nightly master);
-      # empty falls back to the Dockerfile ARG UCX_VERSION default so the
-      # per-branch default lives in one place.
-      UCX_ARG=""
-      if [ -n "${UCX_VER}" ]; then UCX_ARG="--build-arg UCX_VERSION=${UCX_VER}"; fi
-      export PR_IMAGE=${registry_host}${registry_path}/pr/${arch}/nixl-ci-gpu-test:${BUILD_NUMBER}
-      rm -rf /etc/containers/storage.conf && rm -f /usr/share/containers/storage.conf
-      set +x -v
-      echo "$REPO_PASS" | .ci/scripts/registry-login.sh "https://${registry_host}" "$REPO_USER"
-      set +v -x
-      podman build --network host \
-      ${UCX_ARG} \
-      --build-arg PRE_INSTALLED_ENV="true" \
-      --build-arg NIXL_INSTALL_DIR=${NIXL_INSTALL_DIR} \
-      --build-arg NIXL_BUILD_DIR=${NIXL_BUILD_DIR} \
-      --build-arg HAS_GPU=true \
-      --build-arg BASE_IMAGE=${registry_host}${registry_path}/${arch}/nixl-ci-gpu-base:${CI_IMAGE_TAG} \
-      --secret id=ghconfig,src=/tmp/ghconfig \
-      --tag ${PR_IMAGE} \
-      -f .ci/dockerfiles/Dockerfile.gpu-test .
-      for i in {1..6}; do
-          podman push ${PR_IMAGE} && break
-          [ "$i" = 6 ] && exit 1
-          sleep $((2 ** (i - 1)))
-      done
+    run: .ci/scripts/build-test-image.sh nixl-ci-gpu
 
   - name: Allocate Environment
     containerSelector: "{name: 'slurm_helper'}"
@@ -182,7 +156,7 @@ steps:
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_${BUILD_NUMBER}.txt"
       testScript: "hostname; nvidia-smi -L || echo no-gpu-visible; df -h /"
       headNode: "${SLURM_HEAD_NODE}"
-      dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-gpu-test:${BUILD_NUMBER}"
+      dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-gpu-test:${CI_TEST_IMAGE_TAG}"
       credentialsId: "${SCCTL_CREDENTIALS_ID}"
       containerName: "nixl-ci-${BUILD_NUMBER}"
       exportEnroot: "true"  # on failure, export the container to ${ENROOT_MOUNT_PATH} for crash debugging
@@ -199,7 +173,7 @@ steps:
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_${BUILD_NUMBER}.txt"
       testScript: "NIXL_CI_RESERVE_TCP_PORTS=1 .gitlab/test_cpp.sh ${NIXL_INSTALL_DIR} run_uring"
       headNode: "${SLURM_HEAD_NODE}"
-      dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-gpu-test:${BUILD_NUMBER}"
+      dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-gpu-test:${CI_TEST_IMAGE_TAG}"
       credentialsId: "${SCCTL_CREDENTIALS_ID}"
       containerName: "nixl-ci-${BUILD_NUMBER}"
       exportEnroot: "true"  # on failure, export the container to ${ENROOT_MOUNT_PATH} for crash debugging
@@ -216,7 +190,7 @@ steps:
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_${BUILD_NUMBER}.txt"
       testScript: "NIXL_CI_RESERVE_TCP_PORTS=1 .gitlab/test_python.sh ${NIXL_INSTALL_DIR}"
       headNode: "${SLURM_HEAD_NODE}"
-      dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-gpu-test:${BUILD_NUMBER}"
+      dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-gpu-test:${CI_TEST_IMAGE_TAG}"
       credentialsId: "${SCCTL_CREDENTIALS_ID}"
       containerName: "nixl-ci-${BUILD_NUMBER}"
       exportEnroot: "true"  # on failure, export the container to ${ENROOT_MOUNT_PATH} for crash debugging
@@ -233,7 +207,7 @@ steps:
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_${BUILD_NUMBER}.txt"
       testScript: "NIXL_CI_RESERVE_TCP_PORTS=1 .gitlab/test_rust.sh ${NIXL_INSTALL_DIR}"
       headNode: "${SLURM_HEAD_NODE}"
-      dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-gpu-test:${BUILD_NUMBER}"
+      dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-gpu-test:${CI_TEST_IMAGE_TAG}"
       credentialsId: "${SCCTL_CREDENTIALS_ID}"
       containerName: "nixl-ci-${BUILD_NUMBER}"
       exportEnroot: "true"  # on failure, export the container to ${ENROOT_MOUNT_PATH} for crash debugging
@@ -250,7 +224,7 @@ steps:
       jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_${BUILD_NUMBER}.txt"
       testScript: "NIXL_CI_RESERVE_TCP_PORTS=1 .gitlab/test_nixlbench.sh ${NIXL_INSTALL_DIR}"
       headNode: "${SLURM_HEAD_NODE}"
-      dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-gpu-test:${BUILD_NUMBER}"
+      dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-gpu-test:${CI_TEST_IMAGE_TAG}"
       credentialsId: "${SCCTL_CREDENTIALS_ID}"
       containerName: "nixl-ci-${BUILD_NUMBER}"
       exportEnroot: "true"  # on failure, export the container to ${ENROOT_MOUNT_PATH} for crash debugging

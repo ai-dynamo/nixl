@@ -48,7 +48,7 @@ pvc_volumes:
 # podman runner explicitly; without a selector a step runs in each runner,
 # which would fan the whole matrix out over both.
 # The tag is unique per run (cidemo-init.sh): the nightly rebuilds these every
-# time, and they must not collide with the CI_IMAGE_TAG-keyed image that per-PR
+# time, and they must not collide with the CI_WHEEL_BASE_TAG-keyed image that per-PR
 # builds cache on.
 runs_on_dockers:
   - { name: "manylinux", url: "quay.io/podman/stable:v5.7.1", privileged: true }
