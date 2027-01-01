@@ -216,26 +216,30 @@ class NIXLBench:
         else:
             raise ValueError(f"Invalid source for POSIX/HF3FS: {source}")
 
-    def _configure_ucx(self, backend: str, source: str, destination: str):
+    def _configure_ucx(
+        self, backend: str, source: Optional[str], destination: Optional[str]
+    ):
         """Configure UCX, GPUNETIO, Mooncake, and Libfabric plugins (same logic for all)"""
         arg_to_seg_type = {
             "memory": "DRAM",
             "gpu": "VRAM",
         }
 
-        backend = backend.upper()
-        try:
-            self.initiator_seg_type = arg_to_seg_type[source]
-        except KeyError:
-            raise ValueError(
-                f"Invalid source for {backend}: {source}, valid sources are: {arg_to_seg_type.keys()}"
-            )
-        try:
-            self.target_seg_type = arg_to_seg_type[destination]
-        except KeyError:
-            raise ValueError(
-                f"Invalid destination for {backend}: {destination}, valid destinations are: {arg_to_seg_type.keys()}"
-            )
+        def segment(name: str, endpoint: Optional[str], configured: str) -> str:
+            if endpoint is None:
+                if configured not in arg_to_seg_type.values():
+                    raise ValueError(
+                        f"Invalid {name} segment for {backend.upper()}: {configured}, expected DRAM or VRAM"
+                    )
+                return configured
+            if endpoint not in arg_to_seg_type:
+                raise ValueError(
+                    f"Invalid {name} for {backend.upper()}: {endpoint}, expected memory or gpu"
+                )
+            return arg_to_seg_type[endpoint]
+
+        self.initiator_seg_type = segment("source", source, self.initiator_seg_type)
+        self.target_seg_type = segment("destination", destination, self.target_seg_type)
 
     def _configure_obj(self, source: str, destination: str):
         """Configure OBJ plugin for object storage operations."""
@@ -264,15 +268,22 @@ class NIXLBench:
                 f"one of them must be in {list(arg_to_seg_type.keys())}"
             )
 
-    def configure_segment_type(self, backend: str, source: str, destination: str):
-        backend_lower = backend.lower()
+    def configure_segment_type(
+        self, backend: Optional[str], source: Optional[str], destination: Optional[str]
+    ):
+        backend_lower = (self.backend if backend is None else backend).lower()
+        if backend_lower in ["ucx", "gpunetio", "mooncake", "libfabric"]:
+            self._configure_ucx(backend_lower, source, destination)
+            return
 
+        if source is None:
+            source = "file"
+        if destination is None:
+            destination = "memory"
         if backend_lower in ["gds", "gds_mt"]:
             self._configure_gds(source, destination)
         elif backend_lower in ["posix", "hf3fs"]:
             self._configure_posix(source, destination)
-        elif backend_lower in ["ucx", "gpunetio", "mooncake", "libfabric"]:
-            self._configure_ucx(backend_lower, source, destination)
         elif backend_lower == "obj":
             self._configure_obj(source, destination)
         else:

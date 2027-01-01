@@ -188,3 +188,62 @@ def test_ucx_plan_preserves_memory_mapping(model_args):
     params = json.loads(result.output)[0]
     assert params["initiator_seg_type"] == "VRAM"
     assert params["target_seg_type"] == "DRAM"
+
+
+VRAM_SEGMENTS = ["--initiator_seg_type", "VRAM", "--target_seg_type", "VRAM"]
+
+
+@pytest.mark.parametrize(
+    "options,backend,operation,initiator,target",
+    [
+        ([], "UCX", "WRITE", "DRAM", "DRAM"),
+        (["--source", "gpu"], "UCX", "WRITE", "VRAM", "DRAM"),
+        (["--backend", "UCX"], "UCX", "WRITE", "DRAM", "DRAM"),
+        (["--backend", "GDS"], "GDS", "READ", "DRAM", "DRAM"),
+        (["--backend", "POSIX"], "POSIX", "READ", "DRAM", "DRAM"),
+        (VRAM_SEGMENTS, "UCX", "WRITE", "VRAM", "VRAM"),
+        (VRAM_SEGMENTS + ["--source", "memory"], "UCX", "WRITE", "DRAM", "VRAM"),
+        (VRAM_SEGMENTS + ["--destination", "memory"], "UCX", "WRITE", "VRAM", "DRAM"),
+    ],
+)
+def test_default_endpoints_reach_profile(
+    model_args, benchmark_child, options, backend, operation, initiator, target
+):
+    runner = CliRunner()
+    args = model_args + options
+    plan = runner.invoke(cli, ["plan", *args, "--format", "json"])
+    assert plan.exit_code == 0, plan.output
+    params = json.loads(plan.output)[0]
+    expected = {
+        "backend": backend,
+        "op_type": operation,
+        "initiator_seg_type": initiator,
+        "target_seg_type": target,
+    }
+    assert {key: params[key] for key in expected} == expected
+
+    profile = runner.invoke(cli, ["profile", *args])
+    assert profile.exit_code == 0, profile.output
+    argv = benchmark_child.read_text().splitlines()
+    dispatched = dict(zip(argv[::2], argv[1::2]))
+    assert dispatched.get("--backend", "UCX") == backend
+    assert dispatched.get("--op_type", "WRITE") == operation
+    assert dispatched.get("--initiator_seg_type", "DRAM") == initiator
+    assert dispatched.get("--target_seg_type", "DRAM") == target
+
+
+@pytest.mark.parametrize(
+    "option,value,reason",
+    [
+        ("--source", "file", "Invalid source for UCX"),
+        ("--initiator_seg_type", "FILE", "Invalid source segment for UCX"),
+        ("--target_seg_type", "OBJ", "Invalid destination segment for UCX"),
+    ],
+)
+def test_invalid_ucx_endpoint_stops_before_dispatch(
+    model_args, benchmark_child, option, value, reason
+):
+    result = CliRunner().invoke(cli, ["profile", *model_args, option, value])
+    assert isinstance(result.exception, ValueError)
+    assert reason in str(result.exception)
+    assert not benchmark_child.exists()

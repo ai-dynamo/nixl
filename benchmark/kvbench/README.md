@@ -340,8 +340,8 @@ These arguments are used by both `plan` and `profile` commands:
 
 | Argument | Description |
 | -------- | ----------- |
-| `--source` | Source of the nixl descriptors [file, memory, gpu] (default: file) |
-| `--destination` | Destination of the nixl descriptors [file, memory, gpu] (default: memory) |
+| `--source` | Source of the nixl descriptors [file, memory, gpu] (default: `--initiator_seg_type` for memory transfers, file for storage) |
+| `--destination` | Destination of the nixl descriptors [file, memory, gpu] (default: `--target_seg_type` for memory transfers, memory for storage) |
 | `--backend` | Communication backend [UCX, GDS, GDS_MT, POSIX, GPUNETIO, MOONCAKE, HF3FS, OBJ] (default: UCX) |
 | `--worker_type` | Worker to use to transfer data [nixl, nvshmem] (default: nixl) |
 | `--initiator_seg_type` | Memory segment type for initiator [DRAM, VRAM] (default: DRAM) |
