@@ -68,11 +68,13 @@ cancelCompletionCallback(void *) {
 struct uringTest {
     int fd = -1;
     buffers_t buffers;
-    std::unique_ptr<nixlPosixIOQueue> queue;
+    nixlPosixIOQueueShard shard;
+    std::unique_ptr<nixlPosixIOQueue> &queue = shard.queue;
 
     explicit uringTest(submit_mode_t mode, size_t buffer_count = request_count)
         : buffers(buffer_count),
-          queue(nixlPosixIOQueue::instantiate("URING", 64, ring_entries)) {
+          shard(nixlPosixIOQueue::instantiate("URING", 64, ring_entries),
+                nixl_thread_sync_t::NIXL_THREAD_SYNC_NONE) {
         submit_mode = mode;
         submit_calls = transient_submit_errors = cancel_completions = first_ready =
             first_submitted = 0;
@@ -149,7 +151,7 @@ struct uringRequest {
               return list;
           }()),
           operation(op),
-          request(operation, local, remote, test.queue) {}
+          request(operation, local, remote, test.shard) {}
 };
 
 nixl_status_t

@@ -29,6 +29,22 @@ Optionally POSIX plugin can also use liburing.
 `"<modes>:<path>"` string in `metaInfo` (path-mode, backend owns the
 open/close); see [`src/utils/file/README.md`](../../utils/file/README.md#path-mode-file-registration).
 
+## Multi-threaded use
+
+With `NIXL_THREAD_SYNC_RW`, the backend creates several I/O queues, each with its own lock, and
+assigns each transfer request to one of them round-robin when it is prepared. Threads working on
+requests in different queues do not block each other. Other sync modes use a single queue.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `num_io_queues` | `0` | Number of I/O queues with `NIXL_THREAD_SYNC_RW`. `0` picks `min(hardware threads, 8)`; the maximum is 64. Ignored in other sync modes. |
+| `ios_pool_size` | `65536` | I/O entries per queue. A single request must fit in one queue. |
+| `kernel_queue_size` | `256` | Kernel queue depth per queue. |
+
+Each Linux AIO queue reserves kernel AIO events against the system-wide `fs.aio-max-nr` limit.
+If a queue after the first cannot be created, the backend logs a warning and runs with the queues
+it has.
+
 ## Dependencies
 To enable Linux AIO support, you need to install the libaio package:
 
