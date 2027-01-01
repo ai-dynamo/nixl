@@ -364,6 +364,10 @@ NB_ARG_STRING(azure_blob_connection_string,
               "Connection string for Azure Blob backend (alternative to connect to Azurite for "
               "local testing)");
 
+// INFINIA options - only used when backend is INFINIA
+NB_ARG_STRING(infinia_config_file,
+              "",
+              "Path to NIXL config file (TOML) used by the INFINIA backend");
 // DAOS options - data transfers use libdfs directly. The dfuse path is used only by
 // NIXLBench to seed READ tests, validate WRITE tests, and remove benchmark objects.
 NB_ARG_STRING(daos_pool, "", "DAOS pool label or UUID");
@@ -532,6 +536,7 @@ std::string xferBenchConfig::wqs_key_prefix = "";
 std::string xferBenchConfig::azure_blob_account_url = "";
 std::string xferBenchConfig::azure_blob_container_name = "";
 std::string xferBenchConfig::azure_blob_connection_string = "";
+std::string xferBenchConfig::infinia_config_file = "";
 std::string xferBenchConfig::daos_pool = "";
 std::string xferBenchConfig::daos_container = "";
 std::string xferBenchConfig::daos_system = "";
@@ -814,6 +819,15 @@ xferBenchConfig::loadParams(void) {
     // Only load NIXL-specific configurations if using NIXL worker
     if (worker_type == XFERBENCH_WORKER_NIXL) {
         backend = NB_ARG(backend);
+        if (backend == XFERBENCH_BACKEND_INFINIA) {
+            infinia_config_file = NB_ARG(infinia_config_file);
+            // Shared NIXL configuration is loaded on first use, including plugin discovery.
+            if (!infinia_config_file.empty() &&
+                setenv("NIXL_CONFIG_FILE", infinia_config_file.c_str(), 1) != 0) {
+                std::cerr << "Failed to set NIXL_CONFIG_FILE for INFINIA" << std::endl;
+                return -1;
+            }
+        }
         // Discover supported memory types so the storage/object/block predicates work
         // before the real agent is created (the worker later refreshes from the engine).
         backend_mems = discoverPluginMems(backend);

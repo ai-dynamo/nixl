@@ -26,7 +26,7 @@ static const nixl_mem_list_t supported_segments = {DRAM_SEG, VRAM_SEG, OBJ_SEG};
 
 #ifdef STATIC_PLUGIN_INFINIA
 nixlBackendPlugin *
-createStaticInfiniaPlugin() {
+createStaticINFINIAPlugin() {
     return infinia_plugin_t::create(NIXL_PLUGIN_API_VERSION,
                                     INFINIA_PLUGIN_NAME,
                                     INFINIA_PLUGIN_VERSION,

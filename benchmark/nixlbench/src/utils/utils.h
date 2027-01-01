@@ -269,6 +269,7 @@ public:
     static std::string azure_blob_account_url;
     static std::string azure_blob_container_name;
     static std::string azure_blob_connection_string;
+    static std::string infinia_config_file;
     static std::string daos_pool;
     static std::string daos_container;
     static std::string daos_system;
