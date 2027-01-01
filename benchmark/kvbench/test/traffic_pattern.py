@@ -75,16 +75,10 @@ class TrafficPattern:
 
     def __post_init__(self):
         """Pre-compute and cache rank lists from the immutable matrix."""
-        if self.matrix is not None:
-            senders = set()
-            receivers = set()
-            for i in range(self.matrix.shape[0]):
-                for j in range(self.matrix.shape[1]):
-                    if self.matrix[i, j] > 0:
-                        senders.add(i)
-                        receivers.add(j)
-            self._senders = sorted(senders)
-            self._receivers = sorted(receivers)
+        if self.matrix is not None and self.matrix.size:
+            active = self.matrix > 0
+            self._senders = np.flatnonzero(active.any(axis=1)).tolist()
+            self._receivers = np.flatnonzero(active.any(axis=0)).tolist()
         else:
             self._senders = []
             self._receivers = []
@@ -110,14 +104,12 @@ class TrafficPattern:
         if from_ranks is None:
             return list(self._receivers)
         # Filtered case: only receivers that receive from specified senders
-        if self.matrix is None:
+        if self.matrix is None or not self.matrix.size:
             return []
-        result = set()
-        for i in from_ranks:
-            for j in range(self.matrix.shape[1]):
-                if self.matrix[i, j] > 0:
-                    result.add(j)
-        return sorted(result)
+        active = np.zeros(self.matrix.shape[1], dtype=bool)
+        for rank in from_ranks:
+            active |= self.matrix[rank] > 0
+        return np.flatnonzero(active).tolist()
 
     def ranks(self):
         """Return all ranks that are involved in RDMA traffic"""
