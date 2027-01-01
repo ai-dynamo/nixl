@@ -55,12 +55,26 @@ ticketFromBits(uint64_t bits) {
 
 // Same constant-field load as the SDK's own handler dispatch in doca_gpu_dev_verbs_submit,
 // so it follows DOCA_GPUNETIO_VERBS_USE_LDG.
+__device__ inline enum doca_gpu_dev_verbs_nic_handler
+nicHandler(const doca_gpu_dev_verbs_qp *qp) {
+    return static_cast<enum doca_gpu_dev_verbs_nic_handler>(
+        doca_gpu_dev_verbs_load_const(reinterpret_cast<const int *>(&qp->nic_handler)));
+}
+
 __device__ inline bool
 usesGpuSmDoorbell(const doca_gpu_dev_verbs_qp *qp) {
-    return static_cast<enum doca_gpu_dev_verbs_nic_handler>(
-               doca_gpu_dev_verbs_load_const(reinterpret_cast<const int *>(&qp->nic_handler))) ==
-        DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB;
+    const auto handler = nicHandler(qp);
+    return handler == DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB ||
+        handler == DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_BF;
 }
+
+// The consumer can target a different GPU or SDK than the host plugin.
+#if defined(DOCA_GPUNETIO_VERBS_HAS_TMA_COPY) && \
+    (DOCA_VERSION_MAJOR > 3 || (DOCA_VERSION_MAJOR == 3 && DOCA_VERSION_MINOR >= 6))
+inline constexpr bool hasBlueFlame = true;
+#else
+inline constexpr bool hasBlueFlame = false;
+#endif
 
 #if !defined(NIXL_GPUNETIO_PUBLIC_FIFO_ONLY) || !NIXL_GPUNETIO_PUBLIC_FIFO_ONLY
 // This internal SDK helper does not advance the CQ; independent CTA threads

@@ -29,6 +29,7 @@ if get_option('install_headers')
         'impl/gpunetio/device_gpunetio.cuh',
         'impl/gpunetio/device_gpunetio_batch.cuh',
         'impl/gpunetio/device_gpunetio_compat.cuh',
+        'impl/gpunetio/device_gpunetio_scalar_batch.cuh',
         'impl/gpunetio/device_gpunetio_types.h',
         install_dir: prefix_inc + '/gpu/impl/gpunetio',
     )

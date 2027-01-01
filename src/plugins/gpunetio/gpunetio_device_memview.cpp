@@ -63,6 +63,7 @@ nixlDocaEngine::initializeNativeState() {
     std::vector<GpunetioDeviceLane> lanes(state->laneCount);
     std::vector<GpunetioDeviceContext> contexts(state->laneCount);
     for (uint32_t i = 0; i < state->laneCount; ++i) {
+        lanes[i].blue_flame = doorbellMode_ == doorbell_mode::sm_bf ? 1 : 0;
         contexts[i].lane = static_cast<GpunetioDeviceLane *>(state->lane.get()) + i;
         contexts[i].channels = static_cast<GpunetioDeviceLane *>(state->lane.get());
         contexts[i].channel_count = state->laneCount;
@@ -219,9 +220,13 @@ nixlDocaEngine::prepareNativeView(const nixl_meta_dlist_t *local,
                                   cudaMemcpyDeviceToHost)) {
                     return NIXL_ERR_BACKEND;
                 }
-                if (handler != DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB) {
+                if (handler != DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB &&
+                    handler != DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_BF) {
                     return NIXL_ERR_NOT_SUPPORTED;
                 }
+                NIXL_DEBUG << "Native GET/PUT channel " << c << " resolved nic handler "
+                           << static_cast<int>(handler) << ", doorbell="
+                           << (doorbellMode_ == doorbell_mode::sm_bf ? "sm_bf" : "sm_db");
                 bool need_mcst = false;
                 if (!copyOnStream(nativeState_->stream->stream,
                                   &need_mcst,
@@ -253,6 +258,8 @@ nixlDocaEngine::prepareNativeView(const nixl_meta_dlist_t *local,
         header.elems = static_cast<GpunetioViewElem *>(storage.elements.get());
         header.context =
             static_cast<GpunetioDeviceContext *>(nativeState_->context.get()) + channel;
+        header.channels = static_cast<GpunetioDeviceLane *>(nativeState_->lane.get());
+        header.channel_count = nativeState_->laneCount;
         const auto stream = nativeState_->stream->stream;
         if (!copyOnStream(stream,
                           storage.elements.get(),
@@ -271,6 +278,7 @@ nixlDocaEngine::prepareNativeView(const nixl_meta_dlist_t *local,
                 }
                 GpunetioDeviceLane lane{};
                 lane.qp = qps[c];
+                lane.blue_flame = doorbellMode_ == doorbell_mode::sm_bf ? 1 : 0;
                 if (!copyOnStream(stream,
                                   static_cast<GpunetioDeviceLane *>(nativeState_->lane.get()) + c,
                                   &lane,

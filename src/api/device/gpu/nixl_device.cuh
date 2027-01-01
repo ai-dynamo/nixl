@@ -27,6 +27,7 @@
 #define NIXL_SRC_API_DEVICE_GPU_NIXL_DEVICE_CUH
 
 #include <gpu/impl/device_dispatch.cuh>
+#include <gpu/impl/gpunetio/device_gpunetio_scalar_batch.cuh>
 
 namespace nixl::gpu {
 

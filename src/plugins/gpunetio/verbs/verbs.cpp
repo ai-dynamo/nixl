@@ -359,7 +359,8 @@ qp::qp(doca_gpu *gpu_dev_,
                                           cq_rq->get_cq(),
                                           &qp_gverbs);
         if (status != DOCA_SUCCESS) {
-            throw std::runtime_error("Failed to create GPU verbs QP");
+            throw std::runtime_error(std::string("Failed to export GPU verbs QP: ") +
+                                     doca_error_get_descr(status));
         }
 
         status = doca_gpu_verbs_get_qp_dev(qp_gverbs, &qp_gdev_verbs);
@@ -443,9 +444,13 @@ qp::createQp() {
         throw std::runtime_error("Failed to set doca verbs external datapath en");
     }
 
-    status = doca_uar_create(dev, DOCA_UAR_ALLOCATION_TYPE_NONCACHE_DEDICATED, &external_uar);
+    const auto uar_type = nic_handler == DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_BF ?
+        DOCA_UAR_ALLOCATION_TYPE_BLUEFLAME :
+        DOCA_UAR_ALLOCATION_TYPE_NONCACHE_DEDICATED;
+    status = doca_uar_create(dev, uar_type, &external_uar);
     if (status != DOCA_SUCCESS) {
-        throw std::runtime_error("Failed to doca_uar_create NC DEDICATED");
+        throw std::runtime_error(std::string("Failed to create QP UAR: ") +
+                                 doca_error_get_descr(status));
     }
 
     status = doca_verbs_qp_init_attr_set_external_uar(verbs_qp_init_attr.value, external_uar);

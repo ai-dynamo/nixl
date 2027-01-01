@@ -55,3 +55,35 @@ and another set of 32 lines for the second tranfer:
 >>>>>>> CUDA target kernel, buffer 30, all bytes received! val=188
 >>>>>>> CUDA target kernel, buffer 31, all bytes received! val=188
 ```
+
+## Native device PUT qualification
+
+Build a non-release configuration with `build_tests=true` and
+`gpunetio_device_api=enabled`, then run on allocated GPUs with two free
+consecutive OOB ports. GPU indices are relative to `CUDA_VISIBLE_DEVICES`:
+
+```sh
+./nixl_gpunetio_device_put_test <rdma-device> <oob-interface> <gid-index> <base-port> <target-gpu> <DRAM|VRAM> <source-gpu>
+```
+
+`./nixl_gpunetio_device_put_test --abi-only` runs only the layout check, which
+the full test also runs first: PUT must reject a view of ABI 3, 4 or 6
+allocated at 48 bytes, the size of an ABI 3 or 4 view. It needs a GPU but no
+RDMA device. Run it under `compute-sanitizer` to check that the rejection reads
+nothing past the view.
+
+This test uses two native channels and a registered VRAM source. GPU threads
+generate the payload, issue a deferred statusless PUT followed by a tracked PUT,
+poll completion, and immediately reuse the source. THREAD, full WARP and BLOCK
+cooperation run directly and through three Graph replays. Each replay poisons
+source and target; the host checks every target byte and surrounding guards.
+VRAM initialization finishes on the target GPU before the source GPU starts.
+The target can be registered pinned Host memory or VRAM on another GPU.
+The test loads its kernels before creating the backends and destroys both
+backends before freeing CUDA allocations, so their resident progress kernels
+can coexist with PUT and Graph execution.
+
+This is a component correctness test with post-kernel target verification.
+Remote live-consumer visibility, transport fault injection and large-transfer
+qualification are separate checks. A failed run retains possibly active
+resources until process exit; use a disposable test process.
