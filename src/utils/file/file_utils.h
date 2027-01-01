@@ -32,7 +32,10 @@ namespace nixl {
 /**
  * @brief Query file information for a single file
  * @param filename The filename to query (can be prefixed)
- * @return nixl_query_resp_t containing file info if accessible, std::nullopt otherwise
+ * @return nixl_query_resp_t with "size", "mode" and "mtime" if the file is accessible,
+ *         std::nullopt if it does not exist (ENOENT) or the name is empty, and a single
+ *         "error" entry holding the errno value if it could not be inspected (for example
+ *         EACCES or ENOTDIR). An entry with "error" does not mean that the file exists.
  */
 [[nodiscard]] nixl_query_resp_t
 queryFileInfo(const std::string &filename);

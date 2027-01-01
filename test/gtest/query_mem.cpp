@@ -16,6 +16,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <cerrno>
 #include <fstream>
 #include <filesystem>
 #include <optional>
@@ -128,6 +129,18 @@ TEST_F(QueryMemTest, QueryMemWithMixedFiles) {
     EXPECT_TRUE(resp[0].has_value()); // test_file1 exists
     EXPECT_FALSE(resp[1].has_value()); // non_existent_file doesn't exist
     EXPECT_TRUE(resp[2].has_value()); // test_file2 exists
+}
+
+TEST_F(QueryMemTest, QueryMemReportsStatErrors) {
+    // A path below a regular file fails with ENOTDIR, not ENOENT.
+    const auto resp = nixl::queryFileInfo(test_file1 + "/child");
+    ASSERT_TRUE(resp.has_value());
+    EXPECT_EQ(resp->count("size"), 0);
+    ASSERT_EQ(resp->count("error"), 1);
+    EXPECT_EQ(resp->at("error"), std::to_string(ENOTDIR));
+
+    // A missing file is still reported without a value.
+    EXPECT_FALSE(nixl::queryFileInfo(non_existent_file).has_value());
 }
 
 TEST_F(QueryMemTest, QueryMemWithEmptyDescriptors) {
