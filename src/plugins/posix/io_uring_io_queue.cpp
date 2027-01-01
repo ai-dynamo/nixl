@@ -20,6 +20,7 @@
 #include <liburing.h>
 #include <absl/strings/str_format.h>
 #include <cerrno>
+#include <cstdint>
 
 #define MAX_IO_SUBMIT_BATCH_SIZE 64
 #define MAX_IO_CHECK_COMPLETED_BATCH_SIZE 64
@@ -167,12 +168,14 @@ nixlPosixIOQueueUring::prepareSQEs(void) {
         } else {
             nixlPosixIoUringIO *io = ios_to_submit_.front();
             ios_to_submit_.pop_front();
+            // An SQE holds a 32-bit length. Keep oversized requests aligned for direct I/O.
+            const size_t remaining = io->remaining();
+            const unsigned bytes =
+                remaining > UINT32_MAX ? (1U << 30) : static_cast<unsigned>(remaining);
             if (io->read_) {
-                io_uring_prep_read(
-                    sqe, io->fd, io->currentBuf(), io->remaining(), io->currentOffset());
+                io_uring_prep_read(sqe, io->fd, io->currentBuf(), bytes, io->currentOffset());
             } else {
-                io_uring_prep_write(
-                    sqe, io->fd, io->currentBuf(), io->remaining(), io->currentOffset());
+                io_uring_prep_write(sqe, io->fd, io->currentBuf(), bytes, io->currentOffset());
             }
             io_uring_sqe_set_data(sqe, static_cast<nixlPosixIoUringCQEData *>(io));
             io->in_flight_ = true;
@@ -218,7 +221,7 @@ nixlPosixIOQueueUring::finishIO(nixlPosixIoUringIO *io, int res, bool error) {
     }
 
     if (io->clb_) {
-        io->clb_(io->ctx_, error ? 0 : static_cast<uint32_t>(io->len_), error);
+        io->clb_(io->ctx_, error ? 0 : io->len_, error);
     }
 
     io->in_flight_ = false;

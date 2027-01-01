@@ -75,9 +75,9 @@ public:
 
 private:
     void
-    ioDone(uint32_t data_size, int error);
+    ioDone(size_t data_size, int error);
     static void
-    ioDoneClb(void *ctx, uint32_t data_size, int error);
+    ioDoneClb(void *ctx, size_t data_size, int error);
     void
     cancelDone();
     static void
