@@ -33,11 +33,11 @@ namespace {
                size_t index,
                size_t offset,
                size_t size,
+               const char *role,
                bool want_remote,
                const proxyHostView::storedDesc *&desc_out) {
         desc_out = nullptr;
 
-        const char *const role = want_remote ? "dst" : "src";
         const auto *view =
             reinterpret_cast<const proxyHostView *>(static_cast<uintptr_t>(host_view));
         if (view == nullptr) {
@@ -62,6 +62,15 @@ namespace {
         return NIXL_SUCCESS;
     }
 
+    /** The range [offset, offset + size) of a stored descriptor. */
+    nixlMetaDesc
+    sliceOf(const proxyHostView::storedDesc &stored, size_t offset, size_t size) {
+        nixlMetaDesc slice = stored.desc;
+        slice.addr += offset;
+        slice.len = size;
+        return slice;
+    }
+
 } // namespace
 
 nixl_status_t
@@ -71,9 +80,11 @@ resolveSubmission(const nixlProxyCommand &command,
                   proxyBackendSubmission &out) noexcept {
     bool known_opcode = false;
     bool needs_source = false;
+    const bool remote_is_source = command.opcode == nixl_proxy_opcode_t::GET;
     size_t transfer_size = 0;
     switch (command.opcode) {
     case nixl_proxy_opcode_t::PUT:
+    case nixl_proxy_opcode_t::GET:
         known_opcode = true;
         needs_source = true;
         transfer_size = command.size;
@@ -95,7 +106,8 @@ resolveSubmission(const nixlProxyCommand &command,
                                       command.dst_index,
                                       command.dst_offset,
                                       transfer_size,
-                                      /*want_remote=*/true,
+                                      "dst",
+                                      /*want_remote=*/!remote_is_source,
                                       dst_desc);
     if (status != NIXL_SUCCESS) {
         return status;
@@ -108,25 +120,33 @@ resolveSubmission(const nixlProxyCommand &command,
     prepared.peer_index = peer;
     prepared.size = transfer_size;
     prepared.value = needs_source ? 0 : command.atomicValue();
-    prepared.remote = dst_desc->desc;
-    prepared.remote.addr += command.dst_offset;
-    prepared.remote.len = transfer_size;
 
+    const proxyHostView::storedDesc *src_desc = nullptr;
     if (needs_source) {
-        const proxyHostView::storedDesc *src_desc = nullptr;
         status = lookupDesc(command.src_view,
                             command.src_index,
                             command.sourceOffset(),
                             transfer_size,
-                            /*want_remote=*/false,
+                            "src",
+                            /*want_remote=*/remote_is_source,
                             src_desc);
         if (status != NIXL_SUCCESS) {
             return status;
         }
+    }
 
-        prepared.local = src_desc->desc;
-        prepared.local.addr += command.sourceOffset();
-        prepared.local.len = transfer_size;
+    switch (command.opcode) {
+    case nixl_proxy_opcode_t::PUT:
+        prepared.remote = sliceOf(*dst_desc, command.dst_offset, transfer_size);
+        prepared.local = sliceOf(*src_desc, command.sourceOffset(), transfer_size);
+        break;
+    case nixl_proxy_opcode_t::GET:
+        prepared.remote = sliceOf(*src_desc, command.sourceOffset(), transfer_size);
+        prepared.local = sliceOf(*dst_desc, command.dst_offset, transfer_size);
+        break;
+    case nixl_proxy_opcode_t::ATOMIC_ADD:
+        prepared.remote = sliceOf(*dst_desc, command.dst_offset, transfer_size);
+        break;
     }
 
     out = prepared;

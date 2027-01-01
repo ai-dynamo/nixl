@@ -20,6 +20,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "common/nixl_log.h"
 #include "device/device_ops_cuda_gdrcopy.h"
@@ -42,6 +43,74 @@ cudaStatus(cudaError_t error, const char *operation) {
 
 class cudaDeviceOps final : public nixl::deviceOps {
 public:
+    cudaDeviceOps() {
+        // What a GPU is known to need is decided once. Anything that cannot be determined is
+        // treated as a GPU that cannot flush: a GET must not report success without visibility.
+        int device_count = 0;
+        const cudaError_t count_error = cudaGetDeviceCount(&device_count);
+        if (count_error != cudaSuccess) {
+            NIXL_WARN << cudaFailureMsg("cudaGetDeviceCount", count_error)
+                      << ": GPUDirect RDMA write ordering is unknown, so GETs are rejected";
+            return;
+        }
+        flush_modes_.assign(device_count, flushMode::none);
+        for (int device = 0; device < device_count; ++device) {
+            int ordering = 0;
+            const cudaError_t ordering_error =
+                cudaDeviceGetAttribute(&ordering, cudaDevAttrGPUDirectRDMAWritesOrdering, device);
+            if (ordering_error != cudaSuccess) {
+                NIXL_WARN << cudaFailureMsg("cudaDeviceGetAttribute(GPUDirectRDMAWritesOrdering)",
+                                            ordering_error)
+                          << " for GPU " << device << ": its GPUDirect RDMA write ordering is "
+                          << "unknown, so GETs into its memory are rejected";
+                flush_modes_[device] = flushMode::unavailable;
+                continue;
+            }
+            const bool needs_flush = ordering < cudaGPUDirectRDMAWritesOrderingOwner;
+            if (!needs_flush) {
+                continue;
+            }
+            int options = 0;
+            const bool flush_supported =
+                cudaDeviceGetAttribute(
+                    &options, cudaDevAttrGPUDirectRDMAFlushWritesOptions, device) == cudaSuccess &&
+                (options & cudaFlushGPUDirectRDMAWritesOptionHost) != 0;
+            flush_modes_[device] = flush_supported ? flushMode::flush : flushMode::unavailable;
+            if (!flush_supported) {
+                NIXL_WARN << "GPU " << device
+                          << " does not order GPUDirect RDMA writes and cannot flush them, so GETs "
+                             "into its memory are rejected";
+            }
+        }
+    }
+
+    nixl_status_t
+    flushGpuDirectRdmaWrites() noexcept override {
+        int device = 0;
+        const nixl_status_t device_status = getActiveDevice(device);
+        if (device_status != NIXL_SUCCESS) {
+            return device_status;
+        }
+        switch (flushModeOf(device)) {
+        case flushMode::none:
+            return NIXL_SUCCESS;
+        case flushMode::unavailable:
+            return NIXL_ERR_NOT_SUPPORTED;
+        case flushMode::flush:
+            break;
+        }
+        const cudaError_t error = cudaDeviceFlushGPUDirectRDMAWrites(
+            cudaFlushGPUDirectRDMAWritesTargetCurrentDevice, cudaFlushGPUDirectRDMAWritesToOwner);
+        return cudaStatus(error, "cudaDeviceFlushGPUDirectRDMAWrites");
+    }
+
+    bool
+    guaranteesGpuDirectRdmaVisibility() noexcept override {
+        int device = 0;
+        return getActiveDevice(device) == NIXL_SUCCESS &&
+            flushModeOf(device) != flushMode::unavailable;
+    }
+
     nixl_status_t
     doAllocDeviceMem(void *&ptr, size_t size) noexcept override {
         void *allocation;
@@ -145,6 +214,21 @@ public:
                             std::unique_ptr<nixl::hostPublishedDeviceMem> &out) noexcept override {
         return nixl::allocGdrCopyPublishedMem(size, out);
     }
+
+private:
+    enum class flushMode { none, flush, unavailable };
+
+    /** A device outside the decided list is one whose ordering could not be determined. */
+    [[nodiscard]] flushMode
+    flushModeOf(int device) const noexcept {
+        if (device < 0 || static_cast<size_t>(device) >= flush_modes_.size()) {
+            return flushMode::unavailable;
+        }
+        return flush_modes_[device];
+    }
+
+    /** Per device, decided once: does GET data need an explicit flush to reach kernels? */
+    std::vector<flushMode> flush_modes_;
 };
 
 } // namespace

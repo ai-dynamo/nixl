@@ -61,6 +61,7 @@ proxyChannel::submitRecord(proxyTransport &transport,
     proxyRing &ring = rings_[peer];
     proxyRequestState inflight{};
     inflight.op_idx = submission.op_idx;
+    inflight.opcode = submission.opcode;
 
     proxyBackendSubmission prepared_submission;
     nixl_status_t status = resolveSubmission(submission, id_, peer, prepared_submission);
@@ -72,18 +73,31 @@ proxyChannel::submitRecord(proxyTransport &transport,
         return;
     }
 
+    // Success must mean the data is visible to the GPU, so do not start a GET that cannot be.
+    if (prepared_submission.opcode == nixl_proxy_opcode_t::GET &&
+        !ring.gpuDirectRdmaVisibilityGuaranteed()) {
+        NIXL_ERROR
+            << "proxyChannel::submitRecord: GET rejected, its data cannot be made visible to "
+               "the GPU: op_idx="
+            << submission.op_idx << " channel=" << id_ << " peer=" << peer;
+        inflight.status = NIXL_ERR_NOT_SUPPORTED;
+        ring.recordInflight(slot, inflight);
+        return;
+    }
+
     // An atomic add has no source, so its local descriptor is not set.
-    if (prepared_submission.opcode == nixl_proxy_opcode_t::PUT) {
-        NIXL_DEBUG << "proxyChannel::submitRecord: PUT op_idx=" << submission.op_idx
-                   << " channel=" << id_ << " peer=" << peer << " local_addr=" << std::hex
-                   << prepared_submission.local.addr
-                   << " remote_addr=" << prepared_submission.remote.addr << std::dec
-                   << " size=" << prepared_submission.size;
-    } else {
+    if (prepared_submission.opcode == nixl_proxy_opcode_t::ATOMIC_ADD) {
         NIXL_DEBUG << "proxyChannel::submitRecord: ATOMIC_ADD op_idx=" << submission.op_idx
                    << " channel=" << id_ << " peer=" << peer << " remote_addr=" << std::hex
                    << prepared_submission.remote.addr << std::dec
                    << " value=" << prepared_submission.value;
+    } else {
+        NIXL_DEBUG << "proxyChannel::submitRecord: "
+                   << (prepared_submission.opcode == nixl_proxy_opcode_t::GET ? "GET" : "PUT")
+                   << " op_idx=" << submission.op_idx << " channel=" << id_ << " peer=" << peer
+                   << " local_addr=" << std::hex << prepared_submission.local.addr
+                   << " remote_addr=" << prepared_submission.remote.addr << std::dec
+                   << " size=" << prepared_submission.size;
     }
 
     status = transport.submit(prepared_submission, inflight.backend_request);
@@ -119,6 +133,12 @@ proxyChannel::publishCompletions(proxyTransport &transport, proxyPeerSlice peers
                 if (st == NIXL_IN_PROG) {
                     break;
                 }
+                front->status = st;
+            }
+            if (st == NIXL_SUCCESS && front->opcode == nixl_proxy_opcode_t::GET) {
+                // The NIC wrote the data over PCIe, which the release store below does not order:
+                // make it visible to the kernel before the kernel learns the GET is complete.
+                st = ring.flushRdmaWrites();
                 front->status = st;
             }
             NIXL_DEBUG << "proxyChannel::publishCompletions: op_idx=" << front->op_idx
