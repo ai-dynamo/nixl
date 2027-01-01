@@ -21,8 +21,10 @@ import re
 import select
 import signal
 import tempfile
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -338,6 +340,55 @@ def test_notification_from_loaded_remote_agent(two_agents):
     finally:
         receiver.remove_remote_agent(sender_id)
         sender.remove_remote_agent(receiver_id)
+
+
+@pytest.mark.timeout(10, func_only=True)
+def test_concurrent_notification_consumers(one_agent, backend_name):
+    """Concurrent polls must consume each pending notification exactly once."""
+    sender = one_agent
+    config = nixl_agent_config(
+        backends=[backend_name], sync_mode=nixl_thread_sync_t.NIXL_THREAD_SYNC_STRICT
+    )
+    receiver = nixl_agent(str(uuid.uuid4()), config)
+    sender.add_remote_agent(receiver.get_agent_metadata())
+    receiver.add_remote_agent(sender.get_agent_metadata())
+    tags = [i.to_bytes(2, "big") for i in range(128)]
+    start = threading.Barrier(4, timeout=5)
+
+    def consume():
+        start.wait()
+        return [
+            tag for tag in tags if receiver.check_remote_xfer_done(sender.name, tag)
+        ]
+
+    def refresh():
+        start.wait()
+        for _ in tags:
+            receiver.update_notifs()
+
+    try:
+        for tag in tags:
+            sender.send_notif(receiver.name, tag)
+        deadline = time.monotonic() + 4
+        while len(receiver.update_notifs().get(sender.name, [])) < len(tags):
+            if time.monotonic() >= deadline:
+                pytest.fail("Notifications did not arrive before the concurrent polls")
+            time.sleep(0.001)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            updater = pool.submit(refresh)
+            readers = [pool.submit(consume) for _ in range(3)]
+            received = [tag for reader in readers for tag in reader.result()]
+            updater.result()
+        pending = receiver.update_notifs().get(sender.name, [])
+        if sorted(received) != tags or pending:
+            pytest.fail(
+                f"Sent {len(tags)} distinct tags, consumed {len(received)} "
+                f"({len(set(received))} distinct), {len(pending)} pending"
+            )
+    finally:
+        receiver.remove_remote_agent(sender.name)
+        sender.remove_remote_agent(receiver.name)
 
 
 def test_improper_get_xfer_descs(one_empty_agent, one_reg_list):
