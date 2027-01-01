@@ -632,11 +632,18 @@ absl_strings_dep = dependency('absl_strings', required: false)
 absl_synchronization_dep = dependency('absl_synchronization', required: false)
 absl_time_dep = dependency('absl_time', required: false)
 
+absl_deps = [absl_log_dep, absl_log_initialize_dep, absl_flat_hash_map_dep, absl_status_dep,
+             absl_statusor_dep, absl_strings_dep, absl_synchronization_dep, absl_time_dep]
+build_tests = get_option('build_tests') and get_option('buildtype') != 'release'
+if build_tests
+  absl_crc32c_dep = dependency('absl_crc32c', required: false)
+  absl_deps += absl_crc32c_dep
+endif
+
 # A lookup can also resolve to the subproject's static archives, e.g. with
 # --force-fallback-for=absl_base, so those must take the bundling path below too.
 absl_use_subproject = absl_base_dep.type_name() == 'internal'
-foreach dep : [absl_log_dep, absl_log_initialize_dep, absl_flat_hash_map_dep, absl_status_dep,
-               absl_statusor_dep, absl_strings_dep, absl_synchronization_dep, absl_time_dep]
+foreach dep : absl_deps
   absl_use_subproject = absl_use_subproject or not dep.found() or dep.type_name() == 'internal'
 endforeach
 
@@ -672,6 +679,7 @@ if absl_use_subproject
   absl_log_dep = absl_dep
   absl_log_initialize_dep = absl_dep
   absl_flat_hash_map_dep = absl_dep
+  absl_crc32c_dep = absl_dep
   absl_status_dep = absl_dep
   absl_statusor_dep = absl_dep
   absl_strings_dep = absl_dep
@@ -696,7 +704,7 @@ subdir('src')
 if get_option('build_nixl_ep_runtime')
   subdir('runtime/ep')
 endif
-if get_option('build_tests') and get_option('buildtype') != 'release'
+if build_tests
   subdir('test')
 endif
 
