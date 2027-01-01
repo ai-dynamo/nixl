@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -54,10 +54,16 @@ deserializeNotif(const std::string &buffer, nixlBackendTraceSink *sink);
 class nixlUcxConnection : public nixlBackendConnMD {
     private:
         std::vector<std::unique_ptr<nixlUcxEp>> eps;
+        std::vector<std::unique_ptr<nixlUcxEp>> writeNotifEps;
 
     public:
         [[nodiscard]] const std::unique_ptr<nixlUcxEp>& getEp(size_t ep_id) const noexcept {
             return eps[ep_id];
+        }
+
+        [[nodiscard]] const nixlUcxEp *
+        getWriteNotifEp(size_t ep_id) const noexcept {
+            return writeNotifEps.empty() ? nullptr : writeNotifEps[ep_id].get();
         }
 
     friend class nixlUcxEngine;
@@ -335,6 +341,7 @@ private:
     mutable std::atomic<size_t> sharedWorkerIndex_;
     const bool sglEnabled_;
     const bool deviceApiEnabled_;
+    const bool separateWriteNotifEp_;
     nixlBackendTraceSink *const traceSink_;
 
     // Map of agent name to saved nixlUcxConnection info

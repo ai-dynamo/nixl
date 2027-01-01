@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -19,6 +19,7 @@
 #include "ucx_backend_req.h"
 #include "ucx_utils.h"
 
+#include <absl/cleanup/cleanup.h>
 #include <gtest/gtest.h>
 
 #include <chrono>
@@ -131,6 +132,67 @@ protected:
     void
     releaseTransfer() {
         transfer_.reset();
+    }
+
+    void
+    writeWithSeparateNotification() {
+        std::string notification;
+        nixlUcxWorker control_receiver(*context_);
+        ASSERT_EQ(UCS_OK,
+                  control_receiver.regAmCallback(
+                      nixl::ucx::am_cb_op_t::NOTIF_STR, receive, &notification));
+        auto address = control_receiver.epAddr();
+        const auto control_ep = sender_->connect(address.data());
+        ASSERT_NE(nullptr, control_ep);
+        const auto ready =
+            control_ep->sendAm(nixl::ucx::am_cb_op_t::NOTIF_STR, "ready", UCP_AM_SEND_FLAG_EAGER);
+        ASSERT_TRUE(ready == NIXL_SUCCESS || ready == NIXL_IN_PROG);
+        ASSERT_TRUE(waitUntil([&] {
+            sender_->progress();
+            control_receiver.progress();
+            return notification == "ready";
+        }));
+        notification.clear();
+
+        int source = 42;
+        int target = 0;
+        nixlUcxMem source_mem;
+        nixlUcxMem target_mem;
+        ASSERT_EQ(0, context_->memReg(&source, sizeof(source), source_mem, DRAM_SEG));
+        auto unmap_source = absl::MakeCleanup([&] { context_->memDereg(source_mem); });
+        ASSERT_EQ(0, context_->memReg(&target, sizeof(target), target_mem, DRAM_SEG));
+        auto unmap_target = absl::MakeCleanup([&] { context_->memDereg(target_mem); });
+        const auto packed_key = context_->packRkey(target_mem);
+        ASSERT_FALSE(packed_key.empty());
+        const nixl::ucx::rkey rkey(*ep_, packed_key.data());
+
+        std::unique_ptr<nixlUcxBackendReqH, transferDeleter> transfer(
+            new nixlUcxBackendReqH(sender_.get()));
+        transfer->init({}, *ep_, control_ep.get());
+        transfer->setNotif("write complete");
+        nixlUcxReq req = nullptr;
+        const auto posted = ep_->write(
+            &source, source_mem, reinterpret_cast<uint64_t>(&target), rkey, sizeof(source), req);
+        ASSERT_EQ(NIXL_SUCCESS, transfer->append(posted, req));
+        ASSERT_EQ(NIXL_SUCCESS, transfer->flush());
+
+        // Keep the data receiver idle while the notification endpoint can progress.
+        for (unsigned i = 0; i < 64; ++i) {
+            EXPECT_EQ(NIXL_IN_PROG, transfer->status());
+            control_receiver.progress();
+            ASSERT_TRUE(notification.empty());
+        }
+        nixl_status_t status = NIXL_IN_PROG;
+        ASSERT_TRUE(waitUntil([&] {
+            receiver_->progress();
+            control_receiver.progress();
+            status = transfer->status();
+            return status != NIXL_IN_PROG && !notification.empty();
+        }));
+        EXPECT_EQ(NIXL_SUCCESS, status);
+        EXPECT_EQ(source, target);
+        EXPECT_EQ("write complete", notification);
+        EXPECT_TRUE(received_.empty());
     }
 
 private:
@@ -260,6 +322,10 @@ TEST_F(ucxNotification, ReleaseLeavesNotificationSendToItsCallback) {
     releaseTransfer();
     ASSERT_NO_FATAL_FAILURE(progressUntilReceived(payload));
     EXPECT_EQ(0, in_progress.getIgnoredCount());
+}
+
+TEST_F(ucxNotification, SeparateNotificationEndpointWaitsForWriteFlush) {
+    writeWithSeparateNotification();
 }
 
 // The notification is sent with bcopy: when the connection fails while a

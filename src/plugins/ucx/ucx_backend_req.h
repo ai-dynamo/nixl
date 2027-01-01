@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -44,10 +44,13 @@ public:
     }
 
     void
-    init(const ucx_connection_ptr_t &conn, const nixlUcxEp &ep) {
+    init(const ucx_connection_ptr_t &conn,
+         const nixlUcxEp &ep,
+         const nixlUcxEp *notif_ep = nullptr) {
         NIXL_ASSERT(requests_.empty());
         conn_ = conn;
         ep_ = &ep;
+        notifEp_ = notif_ep ? notif_ep : &ep;
         if (notif_.empty()) {
             notifStatus_.reset();
         }
@@ -147,7 +150,7 @@ public:
         if (ret == NIXL_IN_PROG) {
             return NIXL_IN_PROG;
         } else if (ret != NIXL_SUCCESS) {
-            return checkConnection(ret);
+            return checkEndpoint(getEp(), ret);
         }
 
         /* Last request completed successfully, all the others must be in the
@@ -171,7 +174,7 @@ public:
                            << ": UCX completed the endpoint flush while the data request"
                            << " failed with status " << ucs_status_string(ucs_status);
                 requests_[incomplete_reqs++] = req;
-                out_ret = checkConnection(ret);
+                out_ret = checkEndpoint(getEp(), ret);
             }
         }
 
@@ -204,11 +207,11 @@ protected:
     nixl_status_t
     sendNotif() {
         NIXL_ASSERT(!notif_.empty());
-        const nixl_status_t status = getEp().sendAm(nixl::ucx::am_cb_op_t::NOTIF_STR,
-                                                    std::exchange(notif_, {}),
-                                                    UCP_AM_SEND_FLAG_EAGER,
-                                                    notifStatus_,
-                                                    callback_);
+        const nixl_status_t status = notifEp_->sendAm(nixl::ucx::am_cb_op_t::NOTIF_STR,
+                                                      std::exchange(notif_, {}),
+                                                      UCP_AM_SEND_FLAG_EAGER,
+                                                      notifStatus_,
+                                                      callback_);
         if (status != NIXL_IN_PROG) {
             notifStatus_->store(status);
         }
@@ -247,7 +250,7 @@ private:
             return status;
         }
 
-        return checkConnection(status);
+        return checkEndpoint(*notifEp_, status);
     }
 
     [[nodiscard]] bool
@@ -270,12 +273,12 @@ private:
         notif_.clear();
         conn_.reset();
         ep_ = nullptr;
+        notifEp_ = nullptr;
     }
 
-    [[nodiscard]] nixl_status_t
-    checkConnection(const nixl_status_t status = NIXL_SUCCESS) const {
-        NIXL_ASSERT(ep_ != nullptr);
-        const nixl_status_t conn_status = ep_->checkTxState();
+    [[nodiscard]] static nixl_status_t
+    checkEndpoint(const nixlUcxEp &ep, nixl_status_t status) {
+        const nixl_status_t conn_status = ep.checkTxState();
         return (conn_status != NIXL_SUCCESS) ? conn_status : status;
     }
 
@@ -286,8 +289,9 @@ private:
     // Keeps the connection (which owns the endpoint) alive for the lifetime
     // of the request handle.
     ucx_connection_ptr_t conn_;
-    // Resolved endpoint over which data and notifications are sent.
+    // Flush the data endpoint before sending the completion on notifEp_.
     const nixlUcxEp *ep_ = nullptr;
+    const nixlUcxEp *notifEp_ = nullptr;
     absl::InlinedVector<nixlUcxReq, max_requests> requests_;
     nixlUcxWorker *worker_ = nullptr;
     std::string notif_;
