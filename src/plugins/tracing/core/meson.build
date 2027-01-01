@@ -31,7 +31,7 @@ trace_core_dep = declare_dependency(link_with: trace_core_lib,
                                     include_directories: plugins_inc_dirs,
                                     dependencies: trace_core_deps)
 
-shared_library('libtrace_core',
+trace_core_plugin = shared_library('libtrace_core',
     'trace_core_plugin.cpp',
     link_whole: trace_core_lib,
     include_directories: trace_core_inc_dirs,

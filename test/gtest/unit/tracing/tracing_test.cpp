@@ -1130,6 +1130,7 @@ TEST(Tracing, RunningUnderNsysDetectsInjectionVar) {
 // path where no tracer is built at all.
 TEST(Tracing, InvalidSampleRatioIsRejectedWithTracingOff) {
     gtest::ScopedEnv env;
+    env.unsetExternalServiceVars();
     env.addVar("NIXL_TRACE_BACKENDS", "");
     env.addVar(std::string(nixl::trace::traceSampleRatioVar), "abc");
 

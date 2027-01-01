@@ -176,6 +176,9 @@ foreach _fallback : ['cuobjclient-13.4', 'cuobjclient-13.3', 'cuobjclient-13.2',
         _cuobj_modules += _fallback
     endif
 endforeach
+if get_option('disable_cuda')
+    _cuobj_modules = []
+endif
 foreach _cuobj_pkg : _cuobj_modules
     _candidate = dependency(_cuobj_pkg, required: false)
     if _candidate.found()
@@ -187,13 +190,16 @@ endforeach
 if cuobj_dep.found()
     add_project_arguments('-DHAVE_CUOBJ_CLIENT', language: ['cpp'])
     summary({'cuObject (OBJ plugin RDMA)': 'enabled'}, section: 'Dependencies')
-else
+elif not get_option('disable_cuda')
     warning('cuObjClient not found: the OBJ plugin will be built WITHOUT cuObject ' +
             'RDMA acceleration. Searched pkg-config modules: ' +
             ', '.join(_cuobj_modules) + '. Install the libcuobjclient development ' +
             'package, which provides cuobjclient-<version>.pc, and make sure ' +
             'pkg-config can find it (PKG_CONFIG_PATH).')
     summary({'cuObject (OBJ plugin RDMA)': 'DISABLED - cuobjclient not found'},
+            section: 'Dependencies')
+else
+    summary({'cuObject (OBJ plugin RDMA)': 'DISABLED - CUDA disabled'},
             section: 'Dependencies')
 endif
 
@@ -203,7 +209,10 @@ cuda_inc_path = get_option('cudapath_inc')
 cuda_lib_path = get_option('cudapath_lib')
 cuda_stub_path = get_option('cudapath_stub')
 
-if cuda_lib_path == ''
+if get_option('disable_cuda')
+    cuda_dep = dependency('', required: false)
+    message('CUDA disabled via -Ddisable_cuda=true')
+elif cuda_lib_path == ''
     cuda_dep = dependency('cuda', required : false, modules : [ 'cudart', 'cuda' ])
     if not cuda_dep.found()
         # Meson is not detecting CUDA reliably on ARM, fallback to default
@@ -316,7 +325,9 @@ if cuda_dep.found()
         error('Unsupported CUDA version: ' + cuda_version_major + ' (NIXL requires CUDA 13)')
     endif
 else
-    warning('CUDA not found. UCX backend will be built without CUDA support, and some plugins will be disabled.')
+    if not get_option('disable_cuda')
+        warning('CUDA not found. UCX backend will be built without CUDA support, and some plugins will be disabled.')
+    endif
     doca_gpunetio_dep = disabler()
     cuda_wheel_dir = 'nixl_cu13'
 endif

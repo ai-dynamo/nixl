@@ -27,12 +27,18 @@ namespace multi_threading {
 
 class MultiThreadingTestFixture : public testing::Test {
 protected:
+    ScopedEnv isolated_env;
     testing::NiceMock<mocks::GMockBackendEngine> gmock_engine;
     uintptr_t addr = 0;
     size_t len = 1024;
     uint64_t dev_id = 0;
     std::string local_agent_name = "test_agent";
     std::string remote_agent_name = "remote_agent";
+
+    void
+    SetUp() override {
+        isolated_env.unsetExternalServiceVars();
+    }
 
     nixlAgent createAgent(const std::string &name) {
         nixlAgentConfig cfg;
@@ -108,6 +114,8 @@ TEST_F(MultiThreadingTestFixture, ConcurrentTransfersWithPerThreadAgent) {
 }
 
 TEST_F(MultiThreadingTestFixture, ConcurrentAddPlugingDirWithPerThreadAgent) {
+    const LogIgnoreGuard ignore_dup_dir(
+        "Plugin directory already registered: .*nixl_mt_test_plugin_dir");
     auto transfer_sequence = [&]() {
         nixlAgent agent = createAgent(local_agent_name);
         nixlBackendH *backend = verifyMockBackendCreation(agent);

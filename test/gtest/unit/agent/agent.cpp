@@ -98,6 +98,7 @@ namespace agent {
                     const std::string &trace_backends = "",
                     const std::string &sample_ratio = "0")
             : name_(name) {
+            trace_env_.unsetExternalServiceVars();
             trace_env_.addVar("NIXL_TRACE_BACKENDS", trace_backends);
             trace_env_.addVar("NIXL_TRACE_NVTX_WITHOUT_PROFILER", "1");
             trace_env_.addVar("NIXL_TRACE_SAMPLE_RATIO", sample_ratio);
@@ -2215,6 +2216,7 @@ namespace agent {
     TEST(tracingCompiledOut, AgentWarnsOnlyWhenTracingIsRequested) {
         const auto warnings = [](const std::optional<std::string> &backends, bool under_nsys) {
             ScopedEnv env;
+            env.unsetExternalServiceVars();
             if (backends) {
                 env.addVar("NIXL_TRACE_BACKENDS", *backends);
             } else {

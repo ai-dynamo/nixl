@@ -15,7 +15,7 @@
 
 # Reached only when nixl_trace_nvtx_enabled is set (root meson.build), which also
 # provides nvtx_inc_dep.
-shared_library(
+trace_nvtx_plugin = shared_library(
     'libtrace_backend_nvtx',
     'nvtx_plugin.cpp',
     'nvtx_backend.cpp',
