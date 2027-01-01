@@ -927,6 +927,10 @@ nixlLibfabricRail::progressCompletionQueue() {
                 if (req && req->in_use) {
                     if (req->completion_callback) {
                         req->completion_callback(NIXL_ERR_BACKEND);
+                        releaseRequest(req);
+                        // The owner of the request has the error now. The caller may be
+                        // progressing the rail for another transfer.
+                        return NIXL_SUCCESS;
                     }
                     releaseRequest(req);
                 }
@@ -1297,7 +1301,10 @@ nixlLibfabricRail::postRecv(nixlLibfabricReq *req) const {
 }
 
 nixl_status_t
-nixlLibfabricRail::postSend(uint64_t immediate_data, fi_addr_t dest_addr, nixlLibfabricReq *req) {
+nixlLibfabricRail::postSend(uint64_t immediate_data,
+                            fi_addr_t dest_addr,
+                            nixlLibfabricReq *req,
+                            std::chrono::milliseconds retry_limit) {
     if (req->buffer_size == 0 || req->buffer_size > NIXL_LIBFABRIC_SEND_RECV_BUFFER_SIZE) {
         NIXL_ERROR << "Invalid message size=" << req->buffer_size
                    << " (max: " << NIXL_LIBFABRIC_SEND_RECV_BUFFER_SIZE << ")";
@@ -1313,9 +1320,10 @@ nixlLibfabricRail::postSend(uint64_t immediate_data, fi_addr_t dest_addr, nixlLi
                << " XFER_ID=" << NIXL_GET_XFER_ID_FROM_IMM(immediate_data)
                << " dest_addr=" << dest_addr << std::dec << " context=" << &req->ctx;
 
-    // Retry indefinitely until senddata succeeds or fails for all providers
+    // Retry until senddata succeeds or fails for all providers, or until retry_limit has passed
     int ret = -FI_EAGAIN;
     int attempt = 0;
+    const auto deadline = std::chrono::steady_clock::now() + retry_limit;
 
     while (true) {
         // Libfabric fi_senddata call
@@ -1339,7 +1347,11 @@ nixlLibfabricRail::postSend(uint64_t immediate_data, fi_addr_t dest_addr, nixlLi
         }
 
         if (ret == -FI_EAGAIN) {
-            // Resource temporarily unavailable - retry indefinitely for all providers
+            if (retry_limit.count() > 0 && std::chrono::steady_clock::now() >= deadline) {
+                break;
+            }
+
+            // Resource temporarily unavailable - retry for all providers
             attempt++;
 
             // Log every N attempts to avoid log spam

@@ -1891,6 +1891,16 @@ nixlLibfabricEngine::notifSendPriv(const std::string &remote_agent,
     NIXL_DEBUG << "Sending " << binary_notifications.size() << " notification fragments"
                << " total_message_length=" << total_message_length;
 
+    // The send can fail after this call has returned. Without the progress thread, the error is
+    // then read by the next call that progresses the rail, which may be for another transfer.
+    // This callback takes the error, so that call does not return it as its own status.
+    const auto send_completion = [notif_xfer_id](nixl_status_t send_status) {
+        if (send_status != NIXL_SUCCESS) {
+            NIXL_ERROR << "Notification for XFER_ID=" << notif_xfer_id
+                       << " failed in its send CQ with status " << send_status;
+        }
+    };
+
     // Send each notification fragment
     for (size_t seq_id = 0; seq_id < binary_notifications.size(); ++seq_id) {
         auto &binary_notification = binary_notifications[seq_id];
@@ -1930,7 +1940,8 @@ nixlLibfabricEngine::notifSendPriv(const std::string &remote_agent,
         nixl_status_t status = rail_manager_.postControlMessage(
             nixlLibfabricRailManager::ControlMessageType::NOTIFICATION,
             control_request,
-            connection->rail_remote_addr_list_[rail_id][0]);
+            connection->rail_remote_addr_list_[rail_id][0],
+            send_completion);
 
         if (status != NIXL_SUCCESS) {
             NIXL_ERROR << "postControlMessage failed on rail " << rail_id << " for fragment "

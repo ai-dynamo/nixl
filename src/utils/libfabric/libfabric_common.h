@@ -58,6 +58,10 @@
 // Handshake timeout (seconds) for waiting on peer's inbound handshake
 #define NIXL_LIBFABRIC_HANDSHAKE_TIMEOUT_S 60
 
+// How long the send of a transfer-error message retries -FI_EAGAIN. checkXfer sends the message
+// before it returns the error, so a target that is gone must not keep checkXfer from returning.
+#define NIXL_LIBFABRIC_XFER_ERROR_RETRY_MS 100
+
 // Handshake SerDes tag names
 constexpr const char *NIXL_HANDSHAKE_TAG_VER = "ver";
 // Sent by protocol-version-1 peers in place of "ver"; only read to recognise such a peer.

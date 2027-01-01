@@ -18,6 +18,7 @@
 #ifndef NIXL_SRC_UTILS_LIBFABRIC_LIBFABRIC_RAIL_H
 #define NIXL_SRC_UTILS_LIBFABRIC_LIBFABRIC_RAIL_H
 
+#include <chrono>
 #include <vector>
 #include <deque>
 #include <limits>
@@ -504,9 +505,14 @@ public:
     nixl_status_t
     postRecv(nixlLibfabricReq *req) const;
 
-    /** Post send operation with immediate data */
+    /** Post send operation with immediate data
+     * @param retry_limit How long to retry while the provider returns -FI_EAGAIN; 0 for no limit
+     */
     nixl_status_t
-    postSend(uint64_t immediate_data, fi_addr_t dest_addr, nixlLibfabricReq *req);
+    postSend(uint64_t immediate_data,
+             fi_addr_t dest_addr,
+             nixlLibfabricReq *req,
+             std::chrono::milliseconds retry_limit = std::chrono::milliseconds(0));
 
     /** Post RDMA write operation; immediate_data is sent only if fi_flags has FI_REMOTE_CQ_DATA */
     nixl_status_t

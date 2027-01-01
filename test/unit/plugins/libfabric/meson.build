@@ -44,6 +44,15 @@ libfabric_same_agent_test = executable('libfabric_same_agent_test',
 
 test('libfabric_same_agent_test', libfabric_same_agent_test, timeout: 180)
 
+libfabric_peer_error_test = executable('libfabric_peer_error_test',
+        'libfabric_peer_error_test.cpp',
+        dependencies: libfabric_backend_test_dep,
+        include_directories: libfabric_test_include_directories,
+        cpp_args: ['-DHAVE_LIBFABRIC'],
+        install: true)
+
+test('libfabric_peer_error_test', libfabric_peer_error_test, timeout: 180)
+
 if get_option('buildtype') != 'release'
     # Builds the plugin sources into the test, so the --wrap mocks also replace the libfabric
     # calls the plugin makes, and runs the engine on the mocked loopback fabric.
