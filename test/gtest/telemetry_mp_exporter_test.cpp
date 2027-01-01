@@ -381,15 +381,15 @@ TEST_F(MpExporterTest, DurationEventFeedsCounterGaugeAndHistogram) {
     const auto file = singleStoreFile();
     ASSERT_FALSE(file.empty());
 
-    exporter.exportEvent({XFER_TIME, 42});
+    exporter.exportEvent({XFER_TIME, 42000});
 
     const auto snap = readStoreSnapshot(file).snapshot;
     ASSERT_TRUE(snap.has_value());
-    EXPECT_EQ(snap->counters[idx(XFER_TIME)], 42u);
-    EXPECT_EQ(snap->gauges[idx(XFER_TIME)], 42u);
-    EXPECT_EQ(snap->histSums[idx(XFER_TIME)], 42u);
+    EXPECT_EQ(snap->counters[idx(XFER_TIME)], 42000u);
+    EXPECT_EQ(snap->gauges[idx(XFER_TIME)], 42000u);
+    EXPECT_EQ(snap->histSums[idx(XFER_TIME)], 42000u);
 
-    // Default bounds start at 10us, so 42us lands in the 50us bucket (index 2).
+    // Default bounds start at 10us, so 42000ns (42us) lands in the 50us bucket (index 2).
     ASSERT_EQ(snap->bucketCount, nixl::telemetry::defaultHistogramBucketsUs().size());
     EXPECT_DOUBLE_EQ(snap->bucketBounds[2], 50.0);
     EXPECT_EQ(snap->histBuckets[idx(XFER_TIME)][2], 1u);

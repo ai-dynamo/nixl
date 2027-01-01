@@ -293,19 +293,19 @@ TEST_F(telemetryStressTest, MixedConcurrentValueParityUnderCapacity) {
     producers.emplace_back([&] {
         start_gate.wait();
         for (uint64_t i = 0; i < iters; ++i) {
-            telemetry.addXferStats(std::chrono::microseconds(kWXferBase + i),
+            telemetry.addXferStats(std::chrono::nanoseconds(kWXferBase + i),
                                    true,
                                    kWBytesBase + i,
-                                   std::chrono::microseconds(kWPostBase + i));
+                                   std::chrono::nanoseconds(kWPostBase + i));
         }
     });
     producers.emplace_back([&] {
         start_gate.wait();
         for (uint64_t i = 0; i < iters; ++i) {
-            telemetry.addXferStats(std::chrono::microseconds(kRXferBase + i),
+            telemetry.addXferStats(std::chrono::nanoseconds(kRXferBase + i),
                                    false,
                                    kRBytesBase + i,
-                                   std::chrono::microseconds(kRPostBase + i));
+                                   std::chrono::nanoseconds(kRPostBase + i));
         }
     });
 
@@ -393,7 +393,7 @@ TEST_F(telemetryStressTest, PipelineBatchAtomicity) {
             for (uint64_t i = 0; i < iters; ++i) {
                 const uint64_t id = kWriteIdBase + static_cast<uint64_t>(w) * iters + i;
                 telemetry.addXferStats(
-                    std::chrono::microseconds(id), true, id, std::chrono::microseconds(id));
+                    std::chrono::nanoseconds(id), true, id, std::chrono::nanoseconds(id));
             }
         });
     }
@@ -403,7 +403,7 @@ TEST_F(telemetryStressTest, PipelineBatchAtomicity) {
             for (uint64_t i = 0; i < iters; ++i) {
                 const uint64_t id = kReadIdBase + static_cast<uint64_t>(r) * iters + i;
                 telemetry.addXferStats(
-                    std::chrono::microseconds(id), false, id, std::chrono::microseconds(id));
+                    std::chrono::nanoseconds(id), false, id, std::chrono::nanoseconds(id));
             }
         });
     }

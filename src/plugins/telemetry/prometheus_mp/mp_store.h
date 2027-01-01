@@ -37,8 +37,12 @@ namespace nixl::telemetry::mp {
 
 // On-disk schema version for the per-process metric-state store. Independent of
 // the event-buffer TELEMETRY_VERSION: this is a different file format. Bump on
-// any layout change so a reader rejects incompatible files.
-inline constexpr uint32_t MP_STORE_SCHEMA_VERSION = 2;
+// any layout or slot-unit change so a reader rejects incompatible files.
+// Version 3 stores duration slots (counters, gauges, histSums) in raw uint64_t
+// nanoseconds (overflows after ~584.5 years of summed per-request durations,
+// ~584.5 / C years of run time at C transfers in flight) while bucketBounds
+// remains double microseconds.
+inline constexpr uint32_t MP_STORE_SCHEMA_VERSION = 3;
 
 // Store file naming shared by the writer (exporter) and the collector so the
 // collector can discover peer files by globbing "<prefix>*<suffix>".
@@ -162,7 +166,8 @@ struct storeSnapshot {
     // Deliberately NOT cumulative: the reader accumulates, so a scrape racing a
     // writer can never expose non-monotonic buckets.
     std::array<std::array<uint64_t, MP_STORE_MAX_BUCKETS + 1>, MP_STORE_SLOT_COUNT> histBuckets{};
-    // Sum of all observed values per event type, in the event's own units.
+    // Sum of all observed values per event type, in the event's raw units
+    // (uint64_t nanoseconds for duration events; scaled to microseconds on scrape).
     std::array<uint64_t, MP_STORE_SLOT_COUNT> histSums{};
 };
 
@@ -241,8 +246,9 @@ public:
     void
     setGauge(nixl_telemetry_event_type_t type, uint64_t value) noexcept;
 
-    // Records @p value in the histogram bucket it falls into (upper bounds are
-    // inclusive, matching Prometheus) and adds it to the sum for @p type.
+    // Records @p value (raw event units, e.g. nanoseconds for duration events) in
+    // the histogram bucket its exported microsecond value falls into (upper bounds
+    // are inclusive, matching Prometheus) and adds the raw @p value to histSums.
     // Out-of-range types are ignored.
     void
     observeHistogram(nixl_telemetry_event_type_t type, uint64_t value) noexcept;

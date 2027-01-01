@@ -409,10 +409,10 @@ nixlTelemetry::updateTracePhasesDropped(uint64_t trace_phases_dropped) noexcept 
 }
 
 void
-nixlTelemetry::addXferStats(std::chrono::microseconds xfer_time,
+nixlTelemetry::addXferStats(std::chrono::nanoseconds xfer_time,
                             bool is_write,
                             uint64_t bytes,
-                            std::chrono::microseconds post_time) {
+                            std::chrono::nanoseconds post_time) {
     const auto bytes_type = is_write ? nixl_telemetry_event_type_t::AGENT_TX_BYTES :
                                        nixl_telemetry_event_type_t::AGENT_RX_BYTES;
     const auto requests_type = is_write ? nixl_telemetry_event_type_t::AGENT_TX_REQUESTS_NUM :

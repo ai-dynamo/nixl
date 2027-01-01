@@ -22,6 +22,7 @@
 #include "nixl_types.h"
 
 #include <doca_error.h>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -54,6 +55,10 @@ private:
     const std::string agent_name_;
     std::shared_ptr<DocaSharedContext> ctx_;
     std::optional<uint64_t> batchTimestamp_;
+    // Sub-microsecond nanosecond remainders carried across counter increments
+    // for duration event types (DOCA counter APIs accept uint64_t only).
+    // Guarded by g_metrics_mutex.
+    std::array<uint64_t, nixl_telemetry_event_type_count> durationRemainderNs_{};
 
     void
     onBatchBegin() noexcept override;

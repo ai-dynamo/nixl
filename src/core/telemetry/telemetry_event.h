@@ -27,7 +27,7 @@ constexpr char TELEMETRY_BUFFER_SIZE_VAR[] = "NIXL_TELEMETRY_BUFFER_SIZE";
 constexpr char TELEMETRY_RUN_INTERVAL_VAR[] = "NIXL_TELEMETRY_RUN_INTERVAL";
 constexpr char TELEMETRY_ENABLED_METRICS_VAR[] = "NIXL_TELEMETRY_ENABLED_METRICS";
 
-constexpr inline int TELEMETRY_VERSION = 6;
+constexpr inline int TELEMETRY_VERSION = 7;
 
 /**
  * @enum nixl_telemetry_event_type_t
@@ -308,6 +308,56 @@ telemetryMetricDescriptor(const nixl_telemetry_event_type_t type) noexcept {
         break;
     }
     return {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+}
+
+/**
+ * @brief Whether @p type carries a raw duration in nanoseconds.
+ *
+ * Duration events store uint64_t nanoseconds in nixlTelemetryEvent::value_ and
+ * are converted to microseconds by exporters (see telemetryEventToExportValue()).
+ */
+[[nodiscard]] constexpr bool
+telemetryEventIsDurationNs(const nixl_telemetry_event_type_t type) noexcept {
+    switch (type) {
+    case nixl_telemetry_event_type_t::AGENT_XFER_TIME:
+    case nixl_telemetry_event_type_t::AGENT_XFER_POST_TIME:
+        return true;
+    case nixl_telemetry_event_type_t::AGENT_TX_BYTES:
+    case nixl_telemetry_event_type_t::AGENT_RX_BYTES:
+    case nixl_telemetry_event_type_t::AGENT_TX_REQUESTS_NUM:
+    case nixl_telemetry_event_type_t::AGENT_RX_REQUESTS_NUM:
+    case nixl_telemetry_event_type_t::AGENT_MEMORY_REGISTERED:
+    case nixl_telemetry_event_type_t::AGENT_MEMORY_DEREGISTERED:
+    case nixl_telemetry_event_type_t::AGENT_ERR_NOT_POSTED:
+    case nixl_telemetry_event_type_t::AGENT_ERR_INVALID_PARAM:
+    case nixl_telemetry_event_type_t::AGENT_ERR_BACKEND:
+    case nixl_telemetry_event_type_t::AGENT_ERR_NOT_FOUND:
+    case nixl_telemetry_event_type_t::AGENT_ERR_MISMATCH:
+    case nixl_telemetry_event_type_t::AGENT_ERR_NOT_ALLOWED:
+    case nixl_telemetry_event_type_t::AGENT_ERR_REPOST_ACTIVE:
+    case nixl_telemetry_event_type_t::AGENT_ERR_UNKNOWN:
+    case nixl_telemetry_event_type_t::AGENT_ERR_NOT_SUPPORTED:
+    case nixl_telemetry_event_type_t::AGENT_ERR_REMOTE_DISCONNECT:
+    case nixl_telemetry_event_type_t::AGENT_ERR_CANCELED:
+    case nixl_telemetry_event_type_t::AGENT_ERR_NO_TELEMETRY:
+    case nixl_telemetry_event_type_t::AGENT_TRACE_PHASES_DROPPED:
+    case nixl_telemetry_event_type_t::AGENT_TELEMETRY_EVENTS_DROPPED:
+        return false;
+    }
+    return false;
+}
+
+/**
+ * @brief Converts a raw event value to its exporter-facing double unit.
+ *
+ * Duration events (nanoseconds) are scaled to fractional microseconds via a
+ * single division by 1000.0; all other event types are cast unchanged.
+ */
+[[nodiscard]] constexpr double
+telemetryEventToExportValue(const nixl_telemetry_event_type_t type,
+                            const uint64_t raw_value) noexcept {
+    return telemetryEventIsDurationNs(type) ? static_cast<double>(raw_value) / 1000.0 :
+                                              static_cast<double>(raw_value);
 }
 } // namespace nixlEnumStrings
 

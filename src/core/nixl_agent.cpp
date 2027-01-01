@@ -88,25 +88,25 @@ nixlXferReqH::updateRequestStats(nixlTelemetry *telemetry_pub,
 
     static const std::array<std::string, 3> nixl_post_status_str = {
         " Posted", " Posted and Completed", " Completed"};
-    auto duration = timer.elapsed();
+    const auto duration_ns = timer.elapsed();
     if (stat_status == NIXL_TELEMETRY_POST) {
-        telemetry.postDuration = duration;
+        telemetry_.postDurationNs = duration_ns;
     } else if (stat_status == NIXL_TELEMETRY_POST_AND_FINISH) {
-        telemetry.postDuration = duration;
-        telemetry.xferDuration = duration;
+        telemetry_.postDurationNs = duration_ns;
+        telemetry_.xferDurationNs = duration_ns;
     } else { // stat_status == NIXL_TELEMETRY_FINISH
-        telemetry.xferDuration = duration;
+        telemetry_.xferDurationNs = duration_ns;
     }
 
     if (telemetry_pub && (stat_status != NIXL_TELEMETRY_POST)) {
         telemetry_pub->addXferStats(
-            duration, backendOp == NIXL_WRITE, telemetry.totalBytes, telemetry.postDuration);
+            duration_ns, backendOp == NIXL_WRITE, telemetry_.totalBytes, telemetry_.postDurationNs);
     }
 
     NIXL_TRACE << "[NIXL TELEMETRY]: From backend " << engine->getType()
-               << nixl_post_status_str[stat_status] << " Xfer with " << telemetry.descCount
-               << " descriptors of total size " << telemetry.totalBytes << "B in "
-               << duration.count() << "us.";
+               << nixl_post_status_str[stat_status] << " Xfer with " << telemetry_.descCount
+               << " descriptors of total size " << telemetry_.totalBytes << "B in "
+               << duration_ns.count() << "ns.";
 }
 
 nixlDlistH::nixlDlistH(const std::string &remote_agent,
@@ -885,8 +885,8 @@ nixlAgent::makeXferReq(nixl_xfer_op_t operation,
     // Set unconditionally so the trace bytes/desc_count attributes are correct
     // even when telemetry is disabled; both telemetry and tracing read these
     // fields when active.
-    handle->telemetry.totalBytes = result.totalBytes;
-    handle->telemetry.descCount = result.descCount;
+    handle->telemetry_.totalBytes = result.totalBytes;
+    handle->telemetry_.descCount = result.descCount;
 
     data->backendTraceSinks_.warnIfContextUnsupported(*backend, handle->traceable());
     req_hndl = handle.release();
@@ -975,8 +975,8 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
     // Set unconditionally so the trace bytes/desc_count attributes are correct
     // even when telemetry is disabled; both telemetry and tracing read these
     // fields when active.
-    handle->telemetry.totalBytes = total_bytes;
-    handle->telemetry.descCount = handle->initiatorDescs.descCount();
+    handle->telemetry_.totalBytes = total_bytes;
+    handle->telemetry_.descCount = handle->initiatorDescs.descCount();
 
     setTraceArgs(handle->traceable().postIdentity(), opt_args);
     const nixl_status_t ret = handle->engine->prepXfer(handle->backendOp,
@@ -1141,11 +1141,11 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
                          req_hndl->backendOp == NIXL_WRITE ? Record::PostXferReqWrite :
                                                              Record::PostXferReqRead,
                          {AttributeKey::RemoteAgent, req_hndl->remoteAgent},
-                         {AttributeKey::Bytes, req_hndl->telemetry.totalBytes});
+                         {AttributeKey::Bytes, req_hndl->telemetry_.totalBytes});
     setTraceArgs(req_hndl->traceable().postIdentity(), opt_args);
 
     if (timer) {
-        req_hndl->telemetry.startTime = start_time;
+        req_hndl->telemetry_.startTime = start_time;
         req_hndl->timer = *timer;
     }
 
@@ -1231,7 +1231,13 @@ nixlAgent::getXferTelemetry(const nixlXferReqH *req_hndl, nixl_xfer_telem_t &tel
         return req_hndl->status;
     }
 
-    telemetry = req_hndl->telemetry;
+    telemetry.startTime = req_hndl->telemetry_.startTime;
+    telemetry.postDuration =
+        std::chrono::round<chrono_period_us_t>(req_hndl->telemetry_.postDurationNs);
+    telemetry.xferDuration =
+        std::chrono::round<chrono_period_us_t>(req_hndl->telemetry_.xferDurationNs);
+    telemetry.totalBytes = req_hndl->telemetry_.totalBytes;
+    telemetry.descCount = req_hndl->telemetry_.descCount;
     return NIXL_SUCCESS;
 }
 

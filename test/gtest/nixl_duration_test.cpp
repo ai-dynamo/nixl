@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstdint>
 #include <thread>
 
 #include "nixl_duration.h"
@@ -44,14 +45,14 @@ TEST(nixlDurationTest, MeasuresIntervalAccurately) {
     nixlTime::nixlDuration d;
     const auto steady_start = steady_clock::now();
     std::this_thread::sleep_for(window);
-    const auto steady_us = duration_cast<microseconds>(steady_clock::now() - steady_start).count();
-    const auto measured_us = d.elapsed().count();
+    const auto steady_ns = duration_cast<nanoseconds>(steady_clock::now() - steady_start).count();
+    const auto measured_ns = d.elapsed().count();
 
-    EXPECT_GT(measured_us, 0);
-    const auto tolerance = steady_us / 10;
-    EXPECT_NEAR(measured_us, steady_us, tolerance)
-        << "measured=" << measured_us << "us steady=" << steady_us
-        << "us hw_counter=" << nixlTime::fastClockUsesHwCounter();
+    EXPECT_GT(measured_ns, 0);
+    const auto tolerance = steady_ns / 10;
+    EXPECT_NEAR(measured_ns, steady_ns, tolerance)
+        << "measured=" << measured_ns << "ns steady=" << steady_ns
+        << "ns hw_counter=" << nixlTime::fastClockUsesHwCounter();
 }
 
 TEST(nixlDurationTest, RestartRebasesTheStopwatch) {
@@ -61,5 +62,26 @@ TEST(nixlDurationTest, RestartRebasesTheStopwatch) {
     nixlTime::nixlDuration d;
     std::this_thread::sleep_for(milliseconds(20));
     d.restart();
-    EXPECT_LT(d.elapsed().count(), 10000);
+    EXPECT_LT(d.elapsed().count(), 10'000'000);
+}
+
+TEST(nixlDurationTest, ResolvesSubMicrosecondIntervals) {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    GTEST_SKIP() << "timing-sensitive; unreliable under sanitizers";
+#endif
+    bool saw_sub_us = false;
+    const nixlTime::nixlDuration d;
+    for (int i = 0; i < 10000 && !saw_sub_us; ++i) {
+        const int64_t ns = d.elapsed().count();
+        if (ns > 0 && (ns % 1000) != 0) {
+            saw_sub_us = true;
+        }
+    }
+    EXPECT_TRUE(saw_sub_us) << "expected at least one non-1000ns-multiple reading "
+                            << "(hw_counter=" << nixlTime::fastClockUsesHwCounter() << ")";
+}
+
+TEST(nixlDurationTest, NegativeIntervalClampsToZero) {
+    const uint64_t future_base = nixlTime::internal::baseReading() + 1'000'000'000'000ULL;
+    EXPECT_EQ(nixlTime::internal::elapsedSince(future_base).count(), 0);
 }

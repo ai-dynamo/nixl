@@ -381,7 +381,7 @@ TEST_F(docaNixlExporterTest, XferTimeHistogramRecordsObservations) {
 
     const nixl::metrics_test::labelSet labels{{"agent_name", agentName}};
 
-    constexpr std::array<uint64_t, 4> values{5, 30, 200, 700}; // sum 935
+    constexpr std::array<uint64_t, 4> values{5000, 30000, 200000, 700000}; // sum 935 us
     for (const uint64_t v : values) {
         ASSERT_EQ(exporter.exportEvent(
                       nixlTelemetryEvent(nixl_telemetry_event_type_t::AGENT_XFER_TIME, v)),
@@ -426,6 +426,44 @@ TEST_F(docaNixlExporterTest, XferTimeHistogramRecordsObservations) {
     EXPECT_EQ(buckets[100.0], 2.0);
     EXPECT_EQ(buckets[250.0], 3.0);
     EXPECT_EQ(buckets[1000.0], 4.0);
+}
+
+TEST_F(docaNixlExporterTest, DurationGaugeFractionalAndCounterCarriesSubUsRemainder) {
+    constexpr char agent_name[] = "nixl_doca_subus_carry_test";
+    const nixlTelemetryExporterInitParams params{agent_name, 4096};
+    nixlTelemetryDocaExporter exporter(params);
+
+    const nixl::metrics_test::labelSet labels{{"agent_name", agent_name}};
+    constexpr auto post_time = nixl_telemetry_event_type_t::AGENT_XFER_POST_TIME;
+
+    // Phase 1: two 375 ns events (750 ns total) leave a 750 ns remainder; counter
+    // stays 0 while gauge and histogram preserve exact fractional microseconds.
+    ASSERT_EQ(exporter.exportEvent(nixlTelemetryEvent(post_time, 375)), NIXL_SUCCESS);
+    ASSERT_EQ(exporter.exportEvent(nixlTelemetryEvent(post_time, 375)), NIXL_SUCCESS);
+    ASSERT_EQ(exporter.flush(), NIXL_SUCCESS);
+
+    const auto phase1 = scrapeUntilValue(
+        port_, "agent_xfer_post_time_us_count", 2.0, std::chrono::seconds(12), labels);
+    EXPECT_EQ(phase1.latestValue("agent_xfer_post_time_total", labels), std::optional<double>(0.0));
+    EXPECT_EQ(phase1.latestValue("agent_xfer_post_time", labels), std::optional<double>(0.375));
+    EXPECT_EQ(phase1.latestValue("agent_xfer_post_time_us_sum", labels),
+              std::optional<double>(0.75));
+    EXPECT_EQ(phase1.latestValue("agent_xfer_post_time_us_count", labels),
+              std::optional<double>(2.0));
+
+    // Phase 2: 1250 ns + carried 750 ns = 2000 ns -> counter advances to 2
+    // (would be 1 if the remainder had been discarded across flush()).
+    ASSERT_EQ(exporter.exportEvent(nixlTelemetryEvent(post_time, 1250)), NIXL_SUCCESS);
+    ASSERT_EQ(exporter.flush(), NIXL_SUCCESS);
+
+    const auto phase2 = scrapeUntilValue(
+        port_, "agent_xfer_post_time_us_count", 3.0, std::chrono::seconds(12), labels);
+    EXPECT_EQ(phase2.latestValue("agent_xfer_post_time_total", labels), std::optional<double>(2.0));
+    EXPECT_EQ(phase2.latestValue("agent_xfer_post_time", labels), std::optional<double>(1.25));
+    EXPECT_EQ(phase2.latestValue("agent_xfer_post_time_us_sum", labels),
+              std::optional<double>(2.0));
+    EXPECT_EQ(phase2.latestValue("agent_xfer_post_time_us_count", labels),
+              std::optional<double>(3.0));
 }
 
 // IPC->DTS backend (NIX-1599 part 1): with NIXL_TELEMETRY_DOCA_BACKENDS=ipc and no

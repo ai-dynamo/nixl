@@ -210,7 +210,7 @@ TEST_F(MpE2ETest, AllRankProcessesAggregateBehindOneEndpointAndStaleAreDropped) 
     nixlTelemetryPrometheusMpExporter owner(initParams("agent-parent"));
     ASSERT_TRUE(owner.isExporter());
     owner.exportEvent({TX_BYTES, 999});
-    owner.exportEvent({XFER_TIME, 1234});
+    owner.exportEvent({XFER_TIME, 1234500});
 
     // Release the children (they now become writers) and wait for readiness.
     go_write.reset();
@@ -238,10 +238,10 @@ TEST_F(MpE2ETest, AllRankProcessesAggregateBehindOneEndpointAndStaleAreDropped) 
     ASSERT_EQ(hist_sum.size(), static_cast<std::size_t>(kChildren + 1))
         << absl::StrJoin(hist_sum, ", ", absl::PairFormatter("="));
     EXPECT_DOUBLE_EQ(hist_count.at("agent-parent"), 1.0);
-    EXPECT_DOUBLE_EQ(hist_sum.at("agent-parent"), 1234.0);
+    EXPECT_DOUBLE_EQ(hist_sum.at("agent-parent"), 1234.5);
 
     // Buckets are cumulative and carry one series per bound, so where the
-    // parent's single 1234us sample landed is only visible per `le`.
+    // parent's single 1234.5us sample landed is only visible per `le`.
     const auto bucket = [&](const std::string &agent, const std::string &le) {
         return metrics.latestValue("agent_xfer_time_us_bucket",
                                    labelSet{{"agent_name", agent}, {"le", le}});

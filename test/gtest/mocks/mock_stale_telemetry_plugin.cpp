@@ -19,7 +19,7 @@
 extern "C" NIXL_TELEMETRY_PLUGIN_EXPORT nixlTelemetryPlugin *
 nixl_telemetry_plugin_init() {
     static nixlTelemetryPlugin plugin(
-        nixl_telemetry_plugin_api_version::V2, "mock_stale", "0.0.1", nullptr);
+        nixl_telemetry_plugin_api_version::V3, "mock_stale", "0.0.1", nullptr);
     return &plugin;
 }
 
