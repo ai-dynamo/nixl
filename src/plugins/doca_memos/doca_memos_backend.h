@@ -253,8 +253,12 @@ private:
     uint32_t numTasks_ = kDefaultNumTasks;
     uint32_t maxValueLen_ = 0;
     uint16_t maxKeyLen_ = 0;
+    uint32_t chunkSize_ = 0; // Auto-discover unless chunk_size is supplied.
     std::string nguid_ = kDefaultNguid;
     bool convertKeyTo128bit_ = false;
+    std::string cacheLayoutFile_;
+    bool createCacheLayout_ = false;
+    bool hugepageBuffers_ = false;
 
     void
     parseInitParams(const nixl_b_params_t *params);
