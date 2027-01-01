@@ -378,6 +378,12 @@ def gen_matrices_and_compute_time(
     return matrices
 
 
+def _split_bytes(size: int, count: int) -> list[int]:
+    """Spread whole bytes evenly, assigning any remainder to the first ranks."""
+    base, extra = divmod(size, count)
+    return [base + 1] * extra + [base] * (count - extra)
+
+
 def gen_matrix(
     batch: Batch,
     world_size: int,
@@ -392,30 +398,18 @@ def gen_matrix(
     Matrix layout: world_size x world_size
     Each entry [i,j] = bytes sent from rank i to rank j
     """
-    kv_size = batch.kv_cache_size(model_config)
-    kv_slice_size = (
-        kv_size
-        / prefill_worker_config.tp
-        / prefill_worker_config.pp
-        / prefill_worker_config.cp
+    num_peers, remainder = divmod(
+        decode_worker_config.tp, prefill_worker_config.tp * prefill_worker_config.cp
     )
-
-    num_peers = (
-        decode_worker_config.tp / prefill_worker_config.tp / prefill_worker_config.cp
-    )
-    if num_peers % 1 != 0:
+    if remainder:
         raise ValueError("Prefill TP*Prefill CP must be a divisor of decode TP")
-    num_peers = int(num_peers)
-    buf_size = kv_slice_size / num_peers
 
-    mat = np.zeros((world_size, world_size))
-
-    # Prefill → Decode RDMA transfers
+    mat = np.zeros((world_size, world_size), dtype=np.int64)
+    kv_size = int(batch.kv_cache_size(model_config))
     dst_iter = iter(decode_worker)
-    for rank in prefill_worker:
-        for _ in range(num_peers):
-            dst = next(dst_iter)
-            mat[rank, dst] = buf_size
+    for rank, size in zip(prefill_worker, _split_bytes(kv_size, len(prefill_worker))):
+        for buf_size in _split_bytes(size, num_peers):
+            mat[rank, next(dst_iter)] = buf_size
 
     return mat
 
@@ -676,54 +670,16 @@ def main(
             read_sizes = ["0"] * world_size
             write_sizes = ["0"] * world_size
 
-            if all_nodes_per_pattern or storage_only:
-                kv_size = model_config.kv_cache_size(matrix.isl)
-                per_rank_size = int(
-                    kv_size
-                    / prefill_worker_config.tp
-                    / prefill_worker_config.pp
-                    / prefill_worker_config.cp
-                )
-                read_size = int(per_rank_size * hit_rate)
-                write_size = 0 if read_only else int(per_rank_size * (1 - hit_rate))
-
-            if all_nodes_per_pattern:
-                for rank in range(num_prefill_gpus):
-                    if read_size > 0:
-                        read_sizes[rank] = format_size(read_size)
-                    if write_size > 0:
-                        write_sizes[rank] = format_size(write_size)
-            elif storage_only:
-                num_prefill_workers = num_prefill_gpus // (
-                    prefill_worker_config.tp
-                    * prefill_worker_config.pp
-                    * prefill_worker_config.cp
-                )
-                worker_idx = idx % num_prefill_workers
-                worker_size = (
-                    prefill_worker_config.tp
-                    * prefill_worker_config.pp
-                    * prefill_worker_config.cp
-                )
-                start_rank = worker_idx * worker_size
-
-                for rank in range(start_rank, start_rank + worker_size):
-                    if read_size > 0:
-                        read_sizes[rank] = format_size(read_size)
-                    if write_size > 0:
-                        write_sizes[rank] = format_size(write_size)
-            else:
-                for rank in matrix.sender_ranks:
-                    transfer_size = int(matrix.matrix[rank].sum())
-                    if transfer_size > 0:
-                        read_size = int(transfer_size * hit_rate)
-                        write_size = (
-                            0 if read_only else int(transfer_size * (1 - hit_rate))
-                        )
-                        if read_size > 0:
-                            read_sizes[rank] = format_size(read_size)
-                        if write_size > 0:
-                            write_sizes[rank] = format_size(write_size)
+            kv_size = int(model_config.kv_cache_size(matrix.isl))
+            sizes = _split_bytes(kv_size, prefill_worker_size)
+            storage_ranks = (
+                prefill_ranks if all_nodes_per_pattern else matrix.sender_ranks
+            )
+            for rank, size in zip(storage_ranks, cycle(sizes)):
+                read_size = int(size * hit_rate)
+                read_sizes[rank] = str(read_size)
+                if not read_only:
+                    write_sizes[rank] = str(size - read_size)
 
             has_read = any(s != "0" for s in read_sizes)
             has_write = any(s != "0" for s in write_sizes)
@@ -734,7 +690,7 @@ def main(
             if not storage_only:
                 f.write("[rdma]\n")
                 for row in matrix.matrix:
-                    f.write(" ".join(format_size(val) for val in row) + "\n")
+                    f.write(" ".join(str(val) for val in row) + "\n")
             if has_read:
                 f.write("\n[read]\n")
                 f.write(" ".join(read_sizes) + "\n")
