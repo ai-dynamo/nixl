@@ -17,6 +17,7 @@
 #ifndef _NIXL_TYPES_H
 #define _NIXL_TYPES_H
 #include <vector>
+#include <deque>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -69,6 +70,35 @@ enum nixl_status_t {
     NIXL_ERR_NO_TELEMETRY = -12
 };
 
+/** @brief Portable single-bit mask: NIXL_BIT(0) == 1, NIXL_BIT(1) == 2, … */
+#define NIXL_BIT(n) (1u << (n))
+
+/**
+ * @brief Per-entry tracking flags (set of properties). Empty (0) = track only summarized status.
+ *        Chosen at createXferReq/makeXferReq. Extensible for future modes.
+ */
+enum nixl_xfer_track_flag_t : uint32_t {
+    NIXL_XFER_TRACK_ERRORS = NIXL_BIT(0),
+    NIXL_XFER_TRACK_SUCCESSES = NIXL_BIT(1),
+};
+
+using nixl_xfer_track_flags_t = uint32_t;
+
+/**
+ * @struct nixl_xfer_entry_event_t
+ * @brief One (index, status) event from checkXferEvents. Events are appended over time;
+ *        user compares event list length to previous call to see new completions.
+ */
+struct nixl_xfer_entry_event_t {
+    size_t index; /**< Zero-based position of the descriptor in the submitted transfer. */
+    nixl_status_t status; /**< NIXL_SUCCESS or an error code; never NIXL_IN_PROG (entries are only
+                             appended once complete). */
+    std::optional<size_t> bytes{}; /**< Optional output byte count produced for this descriptor. */
+};
+
+// Appending to the deque grows the list without relocating earlier entries.
+using nixl_xfer_entry_events_t = std::deque<nixl_xfer_entry_event_t>;
+
 /**
  * @enum nixl_thread_sync_t
  * @brief An enumeration of supported synchronization modes for NIXL
@@ -97,6 +127,7 @@ enum class nixl_backend_capability_t : uint64_t {
     NOTIF_CALLBACK = 1ULL << 6, ///< Passes received notifications to deliverNotif(), requires NOTIF
     COMPLETION = 1ULL << 7, ///< Calls nixl_opt_b_args_t::callback when a posted request completes
     PREP_RAW_DESCS = 1ULL << 8, ///< prepXfer() works on raw descriptors, see nixlXferDescs
+    XFER_EVENTS = 1ULL << 9, ///< Implements checkXferEvents() for per-entry transfer events
 };
 
 /**
@@ -160,6 +191,8 @@ backendCapabilityStr(const nixl_backend_capability_t cap) noexcept {
         return "COMPLETION";
     case nixl_backend_capability_t::PREP_RAW_DESCS:
         return "PREP_RAW_DESCS";
+    case nixl_backend_capability_t::XFER_EVENTS:
+        return "XFER_EVENTS";
     }
     return "UNKNOWN";
 }
@@ -287,7 +320,7 @@ struct nixlTraceParams {
  *        Change it whenever the layout changes, so that an application built with another
  *        layout fails to load instead of passing a structure of a different size.
  */
-struct [[gnu::abi_tag("v2")]] nixlAgentOptionalArgs {
+struct [[gnu::abi_tag("v3")]] nixlAgentOptionalArgs {
     /**
      * @var backends vector to specify a list of backend handles, to limit the list
      *      of backends to be considered. Used in registerMem / deregisterMem
@@ -318,6 +351,14 @@ struct [[gnu::abi_tag("v2")]] nixlAgentOptionalArgs {
      * @var skipDescMerge Skip merging consecutive descriptors in makeXferReq.
      */
     bool skipDescMerge = false;
+
+    /**
+     * @var trackFlags Per-entry tracking for this transfer (createXferReq/makeXferReq).
+     *      Empty (0): getXferStatus(req, events) returns NIXL_ERR_INVALID_PARAM.
+     *      NIXL_XFER_TRACK_ERRORS and/or NIXL_XFER_TRACK_SUCCESSES: append-only event list.
+     *      Unknown bits are rejected when the request is created.
+     */
+    nixl_xfer_track_flags_t trackFlags = 0;
 
     /**
      * @var includeConnInfo legacy flag to include connection information in partial metadata.
