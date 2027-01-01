@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,13 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import math
 from typing import Any, Dict, Optional
 
 import yaml  # type: ignore
 from models.model_config import ModelConfig
 from models.models import BaseModelArch
-from models.utils import get_precision_size
+from models.utils import get_precision_size, layers_per_pp_rank
 
 
 class DeepSeekR1(BaseModelArch):
@@ -111,8 +110,8 @@ class DeepSeekR1(BaseModelArch):
         # full latent vector.
         io_size = kv_size
         if self.model_config.system.access_pattern == "block":
-            io_size = io_size * math.ceil(
-                self.num_layers / self.model_config.model.pp_size
+            io_size *= layers_per_pp_rank(
+                self.num_layers, self.model_config.model.pp_size
             )
 
         return int(io_size * page_size)

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -88,7 +88,7 @@ def test_kvcache_size(examples_dir, model_arch, model_config, expected_kv_size):
         ("model_llama_3_1_70b.yaml", "block-tp8-pp4.yaml", 5120),
         ("model_llama_3_1_70b.yaml", "block-tp8-pp8.yaml", 2560),
         ("model_llama_3_1_70b.yaml", "block-tp8-pp16.yaml", 1280),
-        ("model_llama_3_1_70b.yaml", "block-tp8-pp32.yaml", 640),
+        ("model_llama_3_1_70b.yaml", "block-tp8-pp32.yaml", 256 * 3),
         ("model_llama_3_1_70b.yaml", "layer-tp8-pp2.yaml", 256),
         ("model_llama_3_1_70b.yaml", "layer-tp8-pp4.yaml", 256),
         ("model_llama_3_1_70b.yaml", "layer-tp8-pp8.yaml", 256),
@@ -149,6 +149,29 @@ def test_io_size_uses_kvcache_quant_mode(
 
     assert model is not None
     assert model.get_io_size() == expected_io_size
+
+
+@pytest.mark.parametrize(
+    "model_arch, model_config, layers",
+    [
+        ("model_llama_3_1_70b.yaml", "block-tp8-pp32.yaml", 3),  # 80 / 32
+        ("model_gpt_oss_120b.yaml", "block-tp8-pp8.yaml", 5),  # 36 / 8
+        ("model_gpt_oss_20b.yaml", "block-tp8-pp32.yaml", 1),  # 24 / 32
+        ("model_qwen3_235b_a22b.yaml", "block-tp8-pp4.yaml", 24),  # 94 / 4
+        ("model_deepseek_r1.yaml", "block-tp8-pp8.yaml", 8),  # 61 / 8
+        ("model_llama_3_1_70b.yaml", "block-tp8-pp8.yaml", 10),  # even split
+    ],
+)
+def test_block_io_covers_whole_layers(examples_dir, model_arch, model_config, layers):
+    from models.models import BaseModelArch, ModelConfig
+
+    model = BaseModelArch.from_yaml(examples_dir / model_arch)
+    config = ModelConfig.from_yaml(examples_dir / model_config)
+    model.set_model_config(config)
+    block_io = model.get_io_size()
+    config.system.access_pattern = "layer"
+
+    assert block_io == layers * model.get_io_size()
 
 
 @pytest.mark.parametrize(
