@@ -154,10 +154,10 @@ nixlHf3fsEngine::putIOObj(nixlHf3fsIO *io) const {
     delete io;
 }
 
-nixl_status_t nixlHf3fsEngine::registerMem (const nixlBlobDesc &mem,
-                                            const nixl_mem_t &nixl_mem,
-                                            nixlBackendMD* &out)
-{
+nixl_status_t
+nixlHf3fsEngine::registerMem(const nixlBlobDesc &mem,
+                             const nixl_mem_t &nixl_mem,
+                             nixlBackendMD *&out) {
     nixl_status_t status = NIXL_SUCCESS;
 
     switch (nixl_mem) {
@@ -236,8 +236,8 @@ nixl_status_t nixlHf3fsEngine::registerMem (const nixlBlobDesc &mem,
     return status;
 }
 
-nixl_status_t nixlHf3fsEngine::deregisterMem (nixlBackendMD* meta)
-{
+nixl_status_t
+nixlHf3fsEngine::deregisterMem(nixlBackendMD *meta) {
     nixlHf3fsMetadata *md = (nixlHf3fsMetadata *)meta;
     if (md->type == NIXL_HF3FS_MEM_TYPE_FILE) {
         nixlHf3fsFileMetadata *file_md = (nixlHf3fsFileMetadata *)md;
@@ -253,8 +253,8 @@ nixl_status_t nixlHf3fsEngine::deregisterMem (nixlBackendMD* meta)
     return NIXL_SUCCESS;
 }
 
-void nixlHf3fsEngine::cleanupIOList(nixlHf3fsBackendReqH *handle) const
-{
+void
+nixlHf3fsEngine::cleanupIOList(nixlHf3fsBackendReqH *handle) const {
     for (auto prev_io : handle->io_list) {
         if (prev_io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) {
             hf3fs_utils->destroyIOV(&prev_io->iov);
@@ -265,8 +265,8 @@ void nixlHf3fsEngine::cleanupIOList(nixlHf3fsBackendReqH *handle) const
     handle->io_list.clear();
 }
 
-void nixlHf3fsEngine::cleanupIOThread(nixlHf3fsBackendReqH *handle) const
-{
+void
+nixlHf3fsEngine::cleanupIOThread(nixlHf3fsBackendReqH *handle) const {
     if (handle->io_status.thread != nullptr) {
         handle->io_status.stop_thread.store(true, std::memory_order_relaxed);
         handle->io_status.thread->join();
@@ -276,28 +276,29 @@ void nixlHf3fsEngine::cleanupIOThread(nixlHf3fsBackendReqH *handle) const
         handle->io_status.error_status = NIXL_SUCCESS;
         handle->io_status.error_message = "";
         handle->io_status.stop_thread.store(false, std::memory_order_relaxed);
+        handle->io_status.thread_exited.store(false, std::memory_order_relaxed);
     }
 }
 
-nixl_status_t nixlHf3fsEngine::prepXfer (const nixl_xfer_op_t &operation,
-                                         const nixl_meta_dlist_t &local,
-                                         const nixl_meta_dlist_t &remote,
-                                         const std::string &remote_agent,
-                                         nixlBackendReqH* &handle,
-                                         const nixl_opt_b_args_t* opt_args) const
-{
+nixl_status_t
+nixlHf3fsEngine::prepXfer(const nixl_xfer_op_t &operation,
+                          const nixl_meta_dlist_t &local,
+                          const nixl_meta_dlist_t &remote,
+                          const std::string &remote_agent,
+                          nixlBackendReqH *&handle,
+                          const nixl_opt_b_args_t *opt_args) const {
     nixlHf3fsBackendReqH *hf3fs_handle;
-    void                *addr = NULL;
-    size_t              size = 0;
-    size_t              offset = 0;
-    int                 buf_cnt  = local.descCount();
-    int                 file_cnt = remote.descCount();
-    nixl_status_t       nixl_err = NIXL_ERR_UNKNOWN;
-    const char          *nixl_mesg = nullptr;
+    void *addr = NULL;
+    size_t size = 0;
+    size_t offset = 0;
+    int buf_cnt = local.descCount();
+    int file_cnt = remote.descCount();
+    nixl_status_t nixl_err = NIXL_ERR_UNKNOWN;
+    const char *nixl_mesg = nullptr;
 
     // Determine which lists contain file/memory descriptors
-    const nixl_meta_dlist_t* file_list = nullptr;
-    const nixl_meta_dlist_t* mem_list = nullptr;
+    const nixl_meta_dlist_t *file_list = nullptr;
+    const nixl_meta_dlist_t *mem_list = nullptr;
     if (local.getType() == FILE_SEG) {
         file_list = &local;
         mem_list = &remote;
@@ -308,10 +309,9 @@ nixl_status_t nixlHf3fsEngine::prepXfer (const nixl_xfer_op_t &operation,
         HF3FS_LOG_RETURN(NIXL_ERR_INVALID_PARAM, "Error: No file descriptors");
     }
 
-    if ((buf_cnt != file_cnt) ||
-        ((operation != NIXL_READ) && (operation != NIXL_WRITE)))  {
+    if ((buf_cnt != file_cnt) || ((operation != NIXL_READ) && (operation != NIXL_WRITE))) {
         HF3FS_LOG_RETURN(NIXL_ERR_INVALID_PARAM,
-            "Error: Count mismatch or invalid operation selection");
+                         "Error: Count mismatch or invalid operation selection");
     }
 
     hf3fs_handle = new nixlHf3fsBackendReqH();
@@ -327,9 +327,9 @@ nixl_status_t nixlHf3fsEngine::prepXfer (const nixl_xfer_op_t &operation,
     for (int i = 0; i < file_cnt; i++) {
         auto file_md = static_cast<nixlHf3fsFileMetadata *>((*file_list)[i].metadataP);
         int file_descriptor = file_md->file_fd.fd();
-        addr = (void*) (*mem_list)[i].addr;
+        addr = (void *)(*mem_list)[i].addr;
         size = (*mem_list)[i].len;
-        offset = (size_t) (*file_list)[i].addr;  // Offset in file
+        offset = (size_t)(*file_list)[i].addr; // Offset in file
         auto mem_md = (nixlHf3fsMetadata *)(*mem_list)[i].metadataP;
 
         nixlHf3fsIO *io = getIOObj();
@@ -372,7 +372,7 @@ nixl_status_t nixlHf3fsEngine::prepXfer (const nixl_xfer_op_t &operation,
         hf3fs_handle->io_list.push_back(io);
     }
 
-    handle = (nixlBackendReqH*) hf3fs_handle;
+    handle = (nixlBackendReqH *)hf3fs_handle;
     return NIXL_SUCCESS;
 
 cleanup_handle:
@@ -382,15 +382,15 @@ cleanup_handle:
     HF3FS_LOG_RETURN(nixl_err, nixl_mesg);
 }
 
-nixl_status_t nixlHf3fsEngine::postXfer (const nixl_xfer_op_t &operation,
-                                         const nixl_meta_dlist_t &local,
-                                         const nixl_meta_dlist_t &remote,
-                                         const std::string &remote_agent,
-                                         nixlBackendReqH* &handle,
-                                         const nixl_opt_b_args_t* opt_args) const
-{
-    nixlHf3fsBackendReqH *hf3fs_handle = (nixlHf3fsBackendReqH *) handle;
-    nixl_status_t        status;
+nixl_status_t
+nixlHf3fsEngine::postXfer(const nixl_xfer_op_t &operation,
+                          const nixl_meta_dlist_t &local,
+                          const nixl_meta_dlist_t &remote,
+                          const std::string &remote_agent,
+                          nixlBackendReqH *&handle,
+                          const nixl_opt_b_args_t *opt_args) const {
+    nixlHf3fsBackendReqH *hf3fs_handle = (nixlHf3fsBackendReqH *)handle;
+    nixl_status_t status;
 
     if (hf3fs_handle->io_list.empty()) {
         HF3FS_LOG_RETURN(NIXL_ERR_INVALID_PARAM, "Error: empty io list");
@@ -400,33 +400,36 @@ nixl_status_t nixlHf3fsEngine::postXfer (const nixl_xfer_op_t &operation,
         hf3fs_handle->io_list.size()) {
         HF3FS_LOG_RETURN(NIXL_ERR_NOT_ALLOWED, "Error: more than UINT_MAX ios");
     }
-    for (auto it = hf3fs_handle->io_list.begin(); it != hf3fs_handle->io_list.end(); ++it) {
-        nixlHf3fsIO* io = *it;
-        void *addr = (io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) ? io->iov.base : io->addr;
+    {
+        const std::lock_guard<std::mutex> guard(hf3fs_handle->ior_lock);
+        for (auto it = hf3fs_handle->io_list.begin(); it != hf3fs_handle->io_list.end(); ++it) {
+            nixlHf3fsIO *io = *it;
+            void *addr = (io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) ? io->iov.base : io->addr;
 
-        // A request can be posted more than once, so copy WRITE data on every post.
-        if (!io->is_read && io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) {
-            memcpy(io->iov.base, io->addr, io->size);
+            // A request can be posted more than once, so copy WRITE data on every post.
+            if (!io->is_read && io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) {
+                memcpy(io->iov.base, io->addr, io->size);
+            }
+
+            status = hf3fs_utils->prepIO(
+                &hf3fs_handle->ior, &io->iov, addr, io->offset, io->size, io->fd, io->is_read, io);
+            if (status != NIXL_SUCCESS) {
+                HF3FS_LOG_RETURN(status, "Error: Failed to prepare IO");
+            }
         }
 
-        status = hf3fs_utils->prepIO(
-            &hf3fs_handle->ior, &io->iov, addr, io->offset, io->size, io->fd, io->is_read, io);
+        status = hf3fs_utils->postIOR(&hf3fs_handle->ior);
         if (status != NIXL_SUCCESS) {
-            HF3FS_LOG_RETURN(status, "Error: Failed to prepare IO");
+            HF3FS_LOG_RETURN(status, "Error: Failed to post IOR");
         }
-    }
-
-    status = hf3fs_utils->postIOR(&hf3fs_handle->ior);
-    if (status != NIXL_SUCCESS) {
-        HF3FS_LOG_RETURN(status, "Error: Failed to post IOR");
     }
 
     hf3fs_handle->submitted_ios.fetch_add(hf3fs_handle->io_list.size(), std::memory_order_relaxed);
 
     // postXfer may be called multiple times, so we need to check if the thread is already running
     if (hf3fs_handle->io_status.thread == nullptr) {
-        hf3fs_handle->io_status.thread = new std::thread(waitForIOsThread, hf3fs_handle,
-                                                         hf3fs_utils);
+        hf3fs_handle->io_status.thread =
+            new std::thread(waitForIOsThread, hf3fs_handle, hf3fs_utils);
         if (hf3fs_handle->io_status.thread == nullptr) {
             HF3FS_LOG_RETURN(NIXL_ERR_BACKEND, "Error: Failed to create io thread");
         }
@@ -435,24 +438,41 @@ nixl_status_t nixlHf3fsEngine::postXfer (const nixl_xfer_op_t &operation,
     return NIXL_IN_PROG;
 }
 
-void nixlHf3fsEngine::waitForIOsThread(void* handle, void *utils)
-{
-    nixlHf3fsBackendReqH* hf3fs_handle = (nixlHf3fsBackendReqH*)handle;
-    hf3fsUtil* hf3fs_utils = (hf3fsUtil*)utils;
-    nixlH3fsThreadStatus* io_status = &hf3fs_handle->io_status;
-    hf3fs_cqe* cqes = new hf3fs_cqe[NUM_CQES];
+void
+nixlHf3fsEngine::waitForIOsThread(void *handle, void *utils) {
+    nixlHf3fsBackendReqH *hf3fs_handle = (nixlHf3fsBackendReqH *)handle;
+    hf3fsUtil *hf3fs_utils = (hf3fsUtil *)utils;
+    nixlH3fsThreadStatus *io_status = &hf3fs_handle->io_status;
+    hf3fs_cqe *cqes = new hf3fs_cqe[NUM_CQES];
 
-    while (!io_status->stop_thread.load(std::memory_order_relaxed) &&
-           (io_status->error_status == NIXL_SUCCESS)) {
-        // Check if we've processed all IOs
+    // After an error, keep draining completions so that no in-flight I/O
+    // can still access caller buffers when checkXfer() returns the error.
+    // The error_status is published immediately so checkXfer() sees it.
+    // If waitForIOs() itself fails, the thread cannot drain and exits early;
+    // thread_exited lets checkXfer() detect this and return the error.
+    bool seen_error = false;
+
+    while (true) {
+        // Check if we've processed all IOs.
         // Dual loads without joint locking is ok here because only this thread
         // modifies completed_ios.
         if (hf3fs_handle->completed_ios.load(std::memory_order_relaxed) >=
             hf3fs_handle->submitted_ios.load(std::memory_order_relaxed)) {
+            if (seen_error) {
+                break; // All IOs drained after error, safe to exit.
+            }
+            if (io_status->stop_thread.load(std::memory_order_relaxed)) {
+                break;
+            }
             // User may call postXfer multiple times, so we could not exit yet,
             // so we must wait for stop condition
             sched_yield();
             continue;
+        }
+
+        // If a normal stop is requested (no error to drain), exit.
+        if (!seen_error && io_status->stop_thread.load(std::memory_order_relaxed)) {
+            break;
         }
 
         // Use a short timeout to allow thread to check stop condition
@@ -465,54 +485,130 @@ void nixlHf3fsEngine::waitForIOsThread(void* handle, void *utils)
         }
 
         int num_completed = 0;
-        nixl_status_t status = hf3fs_utils->waitForIOs(&hf3fs_handle->ior, cqes, NUM_CQES, 1, &ts,
-                                                       &num_completed);
+        nixl_status_t status =
+            hf3fs_utils->waitForIOs(&hf3fs_handle->ior, cqes, NUM_CQES, 1, &ts, &num_completed);
         if (status != NIXL_SUCCESS) {
-            // Write error message before "publishing" it to the other thread.
-            io_status->error_message = "Error: Failed to wait for IOs";
-            io_status->error_status.store(status, std::memory_order_release);
+            if (!seen_error) {
+                // Write error message before "publishing" it to the other thread.
+                io_status->error_message = "Error: Failed to wait for IOs";
+                io_status->error_status.store(status, std::memory_order_release);
+            }
             break;
         }
 
         if (num_completed > 0) {
             for (int i = 0; i < num_completed; i++) {
-                if (cqes[i].result < 0) {
-                    // Write error message before "publishing" it to the other thread.
-                    io_status->error_message = absl::StrFormat(
-                        "Error: I/O operation completed with error: %d", cqes[i].result);
-                    io_status->error_status.store(NIXL_ERR_BACKEND, std::memory_order_release);
-                    break;
+                bool count_completion = true;
+
+                if (!seen_error) {
+                    if (cqes[i].result < 0) {
+                        io_status->error_message = absl::StrFormat(
+                            "Error: I/O operation completed with error: %d", cqes[i].result);
+                        io_status->error_status.store(NIXL_ERR_BACKEND, std::memory_order_release);
+                        seen_error = true;
+                    } else {
+                        nixlHf3fsIO *io = (nixlHf3fsIO *)cqes[i].userdata;
+                        size_t bytes = static_cast<size_t>(cqes[i].result);
+
+                        if (io->is_read && bytes < io->size) {
+                            if (bytes == 0) {
+                                // Zero progress (EOF) — no retry possible.
+                                io_status->error_message =
+                                    absl::StrFormat("Error: short read at EOF: got 0 of %u bytes"
+                                                    " at offset %u",
+                                                    io->size,
+                                                    io->offset);
+                                io_status->error_status.store(NIXL_ERR_BACKEND,
+                                                              std::memory_order_release);
+                                seen_error = true;
+                            } else {
+                                // Partial read — copy completed portion (DRAM)
+                                // and retry the remaining bytes.
+                                if (io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) {
+                                    memcpy(io->addr, io->iov.base, bytes);
+                                }
+                                io->addr = static_cast<uint8_t *>(io->addr) + bytes;
+                                io->offset += bytes;
+                                io->size -= bytes;
+
+                                void *retry_addr = (io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) ?
+                                    static_cast<void *>(io->iov.base) :
+                                    io->addr;
+                                nixl_status_t s;
+                                {
+                                    const std::lock_guard<std::mutex> guard(hf3fs_handle->ior_lock);
+                                    s = hf3fs_utils->prepIO(&hf3fs_handle->ior,
+                                                            &io->iov,
+                                                            retry_addr,
+                                                            io->offset,
+                                                            io->size,
+                                                            io->fd,
+                                                            true,
+                                                            io);
+                                    if (s == NIXL_SUCCESS) {
+                                        s = hf3fs_utils->postIOR(&hf3fs_handle->ior);
+                                    }
+                                }
+                                if (s != NIXL_SUCCESS) {
+                                    io_status->error_message = "Error: Failed to retry short read";
+                                    io_status->error_status.store(NIXL_ERR_BACKEND,
+                                                                  std::memory_order_release);
+                                    seen_error = true;
+                                } else {
+                                    count_completion = false;
+                                }
+                            }
+                        } else if (io->is_read && io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) {
+                            memcpy(io->addr, io->iov.base, io->size);
+                        }
+                    }
                 }
 
-                nixlHf3fsIO* io = (nixlHf3fsIO*)cqes[i].userdata;
-                if (io->is_read && io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) {
-                    memcpy(io->addr, io->iov.base, io->size);
+                if (count_completion) {
+                    // Count the completion so that all in-flight IOs are
+                    // drained before the thread exits.  Release ordering lets
+                    // checkXfer() observe the error via acquire on
+                    // completed_ios.
+                    hf3fs_handle->completed_ios.fetch_add(1, std::memory_order_release);
                 }
-
-                hf3fs_handle->completed_ios.fetch_add(1, std::memory_order_relaxed);
             }
         }
     }
 
+    io_status->thread_exited.store(true, std::memory_order_release);
     delete[] cqes;
 }
 
-nixl_status_t nixlHf3fsEngine::checkXfer(nixlBackendReqH* handle) const
-{
+nixl_status_t
+nixlHf3fsEngine::checkXfer(nixlBackendReqH *handle) const {
     if (handle == nullptr) {
         HF3FS_LOG_RETURN(NIXL_ERR_INVALID_PARAM, "Error: handle is null in checkXfer");
     }
 
-    nixlHf3fsBackendReqH *hf3fs_handle = (nixlHf3fsBackendReqH *) handle;
+    nixlHf3fsBackendReqH *hf3fs_handle = (nixlHf3fsBackendReqH *)handle;
 
     if (hf3fs_handle->io_status.thread == nullptr) {
         HF3FS_LOG_RETURN(NIXL_ERR_INVALID_PARAM,
-            "Error: io thread is not initialized in checkXfer");
+                         "Error: io thread is not initialized in checkXfer");
     }
 
-    // The following is thread safe under the currently valid assumptions that
-    // - error_message is written before error_status is updated, and
-    // - error_status and error_message are not changed after the first error.
+    // Dual loads without joint locking is ok here because Agent-level locking
+    // does not allow submitted_ios to change via postXfer() concurrently.
+    // When an error occurs the IO thread keeps draining, so we return
+    // NIXL_IN_PROG until all submitted IOs are accounted for.  If the IO
+    // thread itself exits early (e.g. waitForIOs failure), thread_exited
+    // lets us fall through to the error check instead of blocking forever.
+    if (hf3fs_handle->completed_ios.load(std::memory_order_acquire) <
+        hf3fs_handle->submitted_ios.load(std::memory_order_relaxed)) {
+        if (!hf3fs_handle->io_status.thread_exited.load(std::memory_order_acquire)) {
+            return NIXL_IN_PROG;
+        }
+    }
+
+    // All IOs complete, or the thread exited early.  Check for an error.
+    // error_message is written before error_status is published (with
+    // release), and the seen_error guard ensures neither field changes
+    // after the first error.  The acquire loads above make them visible.
     const nixl_status_t error_status =
         hf3fs_handle->io_status.error_status.load(std::memory_order_acquire);
     if (error_status != NIXL_SUCCESS) {
@@ -521,20 +617,13 @@ nixl_status_t nixlHf3fsEngine::checkXfer(nixlBackendReqH* handle) const
         HF3FS_LOG_RETURN(error_status, error_message);
     }
 
-    // Dual loads without joing locking is ok here because Agent-level locking does
-    // not allow submitted_ios to change via postXfer() concurrently to this function.
-    if (hf3fs_handle->completed_ios.load(std::memory_order_relaxed) <
-        hf3fs_handle->submitted_ios.load(std::memory_order_relaxed)) {
-        return NIXL_IN_PROG;
-    }
-
     cleanupIOThread(hf3fs_handle);
     return NIXL_SUCCESS;
 }
 
-nixl_status_t nixlHf3fsEngine::releaseReqH(nixlBackendReqH* handle) const
-{
-    nixlHf3fsBackendReqH *hf3fs_handle = (nixlHf3fsBackendReqH *) handle;
+nixl_status_t
+nixlHf3fsEngine::releaseReqH(nixlBackendReqH *handle) const {
+    nixlHf3fsBackendReqH *hf3fs_handle = (nixlHf3fsBackendReqH *)handle;
 
     cleanupIOThread(hf3fs_handle);
     cleanupIOList(hf3fs_handle);

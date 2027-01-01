@@ -25,6 +25,7 @@
 #include "common/uuid_v4.h"
 #include <atomic>
 #include <list>
+#include <mutex>
 #include <unordered_set>
 #include <thread>
 #include "hf3fs_utils.h"
@@ -105,6 +106,7 @@ class nixlH3fsThreadStatus {
         std::atomic<nixl_status_t> error_status{NIXL_SUCCESS};
         std::string error_message = "";
         std::atomic<bool> stop_thread{false};
+        std::atomic<bool> thread_exited{false};
 
         nixlH3fsThreadStatus() = default;
 };
@@ -113,6 +115,7 @@ class nixlHf3fsBackendReqH : public nixlBackendReqH {
     public:
         std::list<nixlHf3fsIO *> io_list;
         hf3fs_ior ior;
+        std::mutex ior_lock;
         std::atomic<uint32_t> completed_ios{0};
         std::atomic<uint32_t> submitted_ios{0};
         nixlH3fsThreadStatus io_status;

@@ -32,6 +32,10 @@ if is_variable('redis_backend_interface')
     unit_test_deps += [redis_unit_test_dep]
 endif
 
+if is_variable('hf3fs_backend_interface')
+    subdir('hf3fs')
+endif
+
 if is_variable('wqs_backend_interface')
     subdir('plugins/wqs')
 endif
