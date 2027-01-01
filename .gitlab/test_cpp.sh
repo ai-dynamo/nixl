@@ -139,14 +139,18 @@ UCX_TLS=self,tcp,cuda_copy NIXL_PLUGIN_UCX_SGL_ENABLE=0 ./bin/nvcomp_agent_test
 ./bin/nvcomp_engine_test --gtest_filter=-nvcompEngineTest.RepeatedConstructionReleasesDeviceMemory
 NIXL_NVCOMP_TEST_EXCLUSIVE_GPU=1 ./bin/nvcomp_engine_test --gtest_filter=nvcompEngineTest.RepeatedConstructionReleasesDeviceMemory
 
-# WQS plugin unit tests (injected client; need neither hugepages nor a WQS service). The test
-# binary is not installed, so run it from the build tree; libwqs_store.so (wqs_mock) is
-# resolved through ${INSTALL_DIR}/lib. Skipped when the WQS plugin was not built.
 nixl_build_dir="${NIXL_BUILD_DIR:-nixl_build}"
 case "${nixl_build_dir}" in
     /*) ;;
     *) nixl_build_dir="${WORKSPACE_DIR}/${nixl_build_dir}" ;;
 esac
+
+# Keep UCX symbol interposition isolated from the main gtest executable.
+"${nixl_build_dir}/test/gtest/ucx_registration"
+
+# WQS plugin unit tests (injected client; need neither hugepages nor a WQS service). The test
+# binary is not installed, so run it from the build tree; libwqs_store.so (wqs_mock) is
+# resolved through ${INSTALL_DIR}/lib. Skipped when the WQS plugin was not built.
 wqs_unit="${nixl_build_dir}/test/gtest/unit/plugins/wqs/wqs_unit"
 if [ -x "${wqs_unit}" ]; then
     "${wqs_unit}"

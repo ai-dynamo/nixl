@@ -38,7 +38,7 @@ struct sglDescImpl {
 
         if (local.metadataP != localMd) [[unlikely]] {
             localMd = local.metadataP;
-            memh = static_cast<nixlUcxPrivateMetadata *>(localMd)->getMem().getMemh();
+            memh = static_cast<nixlUcxPrivateMetadata *>(localMd)->getMemh();
         }
         if (remote.metadataP != remoteMd) [[unlikely]] {
             const auto md = static_cast<nixlUcxPublicMetadata *>(remote.metadataP);
@@ -89,7 +89,7 @@ sglXfer::sglXfer(const nixl_meta_dlist_t &local,
         localAddrs_[i] = reinterpret_cast<void *>(local[i].addr);
         remoteAddrs_[i] = remote[i].addr;
         lengths_[i] = local[i].len;
-        memhs_[i] = lmd->getMem().getMemh();
+        memhs_[i] = lmd->getMemh();
         rkeys_[i] = rmd->getRkey(worker_id).get();
         if (remoteMds_) {
             remoteMds_[i] = rmd;
