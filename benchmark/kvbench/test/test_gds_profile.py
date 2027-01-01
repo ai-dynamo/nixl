@@ -188,3 +188,126 @@ def test_ucx_plan_preserves_memory_mapping(model_args):
     params = json.loads(result.output)[0]
     assert params["initiator_seg_type"] == "VRAM"
     assert params["target_seg_type"] == "DRAM"
+
+
+@pytest.mark.parametrize(
+    "options,capacity",
+    [
+        ([], 1 << 20),
+        (["--num_threads", "3"], 3 << 20),
+        (["--scheme", "tp", "--tp", "8"], 8 << 20),
+        (["--scheme", "tp", "--tp", "8", "--num_threads", "3"], 24 << 20),
+        (["--num_threads", "3", "--total_buffer_size", str(6 << 20)], 6 << 20),
+    ],
+)
+def test_buffer_holds_a_batch_per_device_and_thread(
+    model_args, benchmark_child, options, capacity
+):
+    args = model_args + ["--backend", "UCX", "--source", "memory"] + options
+    runner = CliRunner()
+    plan = runner.invoke(cli, ["plan", *args, "--format", "json"])
+    assert plan.exit_code == 0, plan.output
+    params = json.loads(plan.output)[0]
+    assert params["total_buffer_size"] == capacity
+
+    profile = runner.invoke(cli, ["profile", *args])
+    assert profile.exit_code == 0, profile.output
+    argv = benchmark_child.read_text().splitlines()
+    assert int(argv[argv.index("--total_buffer_size") + 1]) == capacity
+
+
+@pytest.mark.parametrize("capacity", [1 << 20, (3 << 20) + 1])
+def test_invalid_buffer_stops_before_profile(model_args, benchmark_child, capacity):
+    result = CliRunner().invoke(
+        cli,
+        [
+            "profile",
+            *model_args,
+            "--backend",
+            "POSIX",
+            "--num_threads",
+            "3",
+            "--total_buffer_size",
+            str(capacity),
+        ],
+    )
+    assert isinstance(result.exception, ValueError)
+    assert "--total_buffer_size" in str(result.exception)
+    assert not benchmark_child.exists()
+
+
+@pytest.mark.parametrize("mode,capacity", [("SG", 1 << 20), ("MG", 4 << 20)])
+def test_storage_buffer_uses_active_devices(model_args, mode, capacity):
+    result = CliRunner().invoke(
+        cli,
+        [
+            "plan",
+            *model_args,
+            "--format",
+            "json",
+            "--backend",
+            "GDS",
+            "--source",
+            "gpu",
+            "--destination",
+            "file",
+            "--mode",
+            mode,
+            "--num_initiator_dev",
+            "4",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)[0]["total_buffer_size"] == capacity
+
+
+def test_many_to_one_requires_space_for_separate_receiver_regions(model_args):
+    args = [
+        "plan",
+        *model_args,
+        "--format",
+        "json",
+        "--backend",
+        "UCX",
+        "--source",
+        "memory",
+        "--scheme",
+        "manytoone",
+        "--mode",
+        "MG",
+        "--num_initiator_dev",
+        "4",
+    ]
+    runner = CliRunner()
+    for extra in ([], ["--total_buffer_size", str(4 << 20)]):
+        result = runner.invoke(cli, args + extra)
+        assert result.exit_code != 0
+        assert str(16 << 20) in result.output
+
+    result = runner.invoke(cli, args + ["--total_buffer_size", str(16 << 20)])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)[0]["total_buffer_size"] == 16 << 20
+
+
+def test_storage_has_no_many_to_one_receiver(model_args):
+    args = [
+        "plan",
+        *model_args,
+        "--format",
+        "json",
+        "--backend",
+        "POSIX",
+        "--source",
+        "memory",
+        "--destination",
+        "file",
+        "--mode",
+        "MG",
+        "--num_initiator_dev",
+        "4",
+        "--scheme",
+        "manytoone",
+    ]
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)[0]["total_buffer_size"] == 4 << 20

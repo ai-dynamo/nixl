@@ -109,7 +109,9 @@ def nixl_bench_args(func):
         "--check_consistency", is_flag=True, help="Enable consistency checking"
     )(func)
     func = click.option(
-        "--total_buffer_size", type=int, help="Total buffer size (default: 8GiB)"
+        "--total_buffer_size",
+        type=int,
+        help="Total buffer size in bytes (default: one batch per device and thread). Required for network manytoone with multiple initiators.",
     )(func)
     func = click.option(
         "--recreate_xfer",
