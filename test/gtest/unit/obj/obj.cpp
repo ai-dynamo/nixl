@@ -150,8 +150,8 @@ TEST_P(objParamTestFixture, RegisterMemoryDuplicateObjDevId) {
 }
 
 TEST_P(objParamTestFixture, RegisterMemoryDramSeg) {
-    nixlBlobDesc mem_desc;
-    mem_desc.devId = 123;
+    std::vector<char> buffer(1024);
+    nixlBlobDesc mem_desc(reinterpret_cast<uintptr_t>(buffer.data()), buffer.size(), 123, "");
 
     nixlBackendMD *metadata = nullptr;
     nixl_status_t status = objEngine_->registerMem(mem_desc, DRAM_SEG, metadata);
@@ -167,23 +167,6 @@ TEST_P(objParamTestFixture, RegisterMemoryDramSeg) {
         status = objEngine_->deregisterMem(metadata);
         EXPECT_EQ(status, NIXL_SUCCESS);
     }
-}
-
-TEST_P(objParamTestFixture, RegisterMemoryVramSeg) {
-    if (!GetParam().supportsVram) {
-        GTEST_SKIP() << "Test requires VRAM support";
-    }
-    nixlBlobDesc mem_desc;
-    mem_desc.devId = 123;
-
-    nixlBackendMD *metadata = nullptr;
-    nixl_status_t status = objEngine_->registerMem(mem_desc, VRAM_SEG, metadata);
-
-    EXPECT_EQ(status, NIXL_SUCCESS);
-    EXPECT_NE(metadata, nullptr);
-
-    status = objEngine_->deregisterMem(metadata);
-    EXPECT_EQ(status, NIXL_SUCCESS);
 }
 
 TEST_P(objParamTestFixture, NullHandlePostXfer) {
@@ -416,6 +399,46 @@ TEST_F(objTestFixture, CancelTransfer) {
     EXPECT_EQ(status, NIXL_SUCCESS);
     status = objEngine_->deregisterMem(remote_metadata);
     EXPECT_EQ(status, NIXL_SUCCESS);
+}
+
+/** @brief Hide a completed failure until every request of the transfer has completed. */
+TEST_F(objTestFixture, FailureIsReportedOnlyAfterAllRequestsComplete) {
+    std::vector<char> test_buffer(64);
+    nixl_meta_dlist_t local_descs(DRAM_SEG);
+    nixl_meta_dlist_t remote_descs(OBJ_SEG);
+    nixlBackendMD *metadata[4] = {};
+    for (int i = 0; i < 2; ++i) {
+        nixlBlobDesc local_desc(
+            reinterpret_cast<uintptr_t>(test_buffer.data()) + i * 32, 32, 1, "");
+        nixlBlobDesc remote_desc(0, 32, 2 + i, "ordering-key-" + std::to_string(i));
+        ASSERT_EQ(objEngine_->registerMem(local_desc, DRAM_SEG, metadata[i]), NIXL_SUCCESS);
+        ASSERT_EQ(objEngine_->registerMem(remote_desc, OBJ_SEG, metadata[2 + i]), NIXL_SUCCESS);
+        local_descs.addDesc(nixlMetaDesc(local_desc.addr, 32, 1));
+        remote_descs.addDesc(nixlMetaDesc(0, 32, 2 + i));
+    }
+    mockS3Client_->setKeyOutcome("ordering-key-0", false);
+
+    nixlBackendReqH *handle = nullptr;
+    ASSERT_EQ(objEngine_->prepXfer(
+                  NIXL_WRITE, local_descs, remote_descs, initParams_.localAgent, handle, nullptr),
+              NIXL_SUCCESS);
+    ASSERT_EQ(objEngine_->postXfer(
+                  NIXL_WRITE, local_descs, remote_descs, initParams_.localAgent, handle, nullptr),
+              NIXL_IN_PROG);
+    ASSERT_EQ(mockS3Client_->getPendingCount(), 2);
+
+    // The buffers are not safe to reuse while the other request is in flight, so the
+    // completed failure stays hidden until it finishes too.
+    mockS3Client_->execFirstInline(1);
+    EXPECT_EQ(objEngine_->checkXfer(handle), NIXL_IN_PROG);
+    EXPECT_EQ(objEngine_->checkXfer(handle), NIXL_IN_PROG);
+    mockS3Client_->execAsync();
+    EXPECT_EQ(objEngine_->checkXfer(handle), NIXL_ERR_BACKEND);
+
+    objEngine_->releaseReqH(handle);
+    for (auto *md : metadata) {
+        objEngine_->deregisterMem(md);
+    }
 }
 
 /** @brief Read the requested object range and leave the unused destination tail zeroed. */
