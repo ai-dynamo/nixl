@@ -15,11 +15,15 @@
 
 ARG BASE_IMAGE=lmsysorg/sglang:latest
 FROM --platform=$TARGETPLATFORM ${BASE_IMAGE}
+ARG BASE_IMAGE
 
 # Build context is expected to contain only wheel files for one architecture.
 COPY . /tmp/nixl-wheels
 
 RUN set -eux; \
+    case "$BASE_IMAGE" in \
+        *sglang:nightly-cu134*) pip install --no-cache-dir 'sglang-router==0.3.2' ;; \
+    esac; \
     ls -lah /tmp/nixl-wheels/*.whl ; \
     pip install --no-cache-dir --no-deps --force-reinstall /tmp/nixl-wheels/*.whl; \
     rm -rf /tmp/nixl-wheels
