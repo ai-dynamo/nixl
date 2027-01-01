@@ -167,7 +167,7 @@ private:
                 if (stop_action == on_stop_action_t::STOP && shared_this->stopCalled_) {
                     // No-op.
                 } else if (generation != shared_this->generation_) {
-                    NIXL_WARN << shared_this->getLogPrefix()
+                    NIXL_INFO << shared_this->getLogPrefix()
                               << "Connection has been reset. Drop stale operation.";
                 } else if (error) {
                     shared_this->onError(generation, error, what);
@@ -447,6 +447,10 @@ private:
         if (generation != this->generation_) {
             return;
         }
+
+        // Advance generation so sibling async operations canceled or already queued
+        // for the closed socket do not re-enter onError() and tear down the retry.
+        generation_++;
 
         asio::error_code ec;
         socket_.close(ec);
