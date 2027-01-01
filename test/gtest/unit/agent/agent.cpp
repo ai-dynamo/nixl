@@ -2275,6 +2275,30 @@ namespace agent {
         EXPECT_EQ(agent_->deregisterMem(reg_dlist, &extra_params), NIXL_SUCCESS);
     }
 
+    TEST_F(singleAgentSessionFixture, FailedDeregisterPreservesSelfTransferTarget) {
+        selfXferSetup setup;
+        agent_helper_->setupSelfXfer(setup);
+        auto &engine = agent_helper_->getGMockEngine();
+
+        const blob unregistered;
+        auto mixed = setup.regDlist;
+        mixed.addDesc(unregistered.getDesc());
+        EXPECT_CALL(engine, unloadMD).Times(0);
+        EXPECT_CALL(engine, deregisterMem).Times(0);
+        EXPECT_EQ(agent_->deregisterMem(mixed), NIXL_ERR_NOT_FOUND);
+        testing::Mock::VerifyAndClearExpectations(&engine);
+
+        nixlDlistH *target = nullptr;
+        ASSERT_EQ(agent_->prepXferDlist(local_agent_name, setup.xferDlist, target), NIXL_SUCCESS);
+        EXPECT_EQ(agent_->releasedDlistH(target), NIXL_SUCCESS);
+
+        const testing::InSequence cleanup;
+        EXPECT_CALL(engine, unloadMD);
+        EXPECT_CALL(engine, deregisterMem);
+        EXPECT_EQ(agent_->deregisterMem(setup.regDlist), NIXL_SUCCESS);
+        EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(&engine));
+    }
+
     TEST_F(singleAgentSessionFixture, RegisterDeregisterMemRepeatedTest) {
         constexpr int kWarmupIters = 3;
         constexpr int kTimedIters = 64;
