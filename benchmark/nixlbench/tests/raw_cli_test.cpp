@@ -79,7 +79,7 @@ namespace {
         }
 
         bool found_selection_toggle = false;
-        for (const char *key : {"use_aio", "use_uring", "use_posix_aio"}) {
+        for (const char *key : {"use_aio", "use_uring"}) {
             const auto parameter = metadata->parameters.find(key);
             if (parameter != metadata->parameters.end()) {
                 found_selection_toggle = true;

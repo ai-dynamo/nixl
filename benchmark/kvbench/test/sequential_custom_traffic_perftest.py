@@ -223,13 +223,11 @@ class SequentialCTPerftest(CTPerftest):
                 backend_params = {
                     "use_uring": "true",
                     "use_aio": "false",
-                    "use_posix_aio": "false",
                 }
             elif storage_posix_api == "aio":
                 backend_params = {
                     "use_aio": "true",
                     "use_uring": "false",
-                    "use_posix_aio": "false",
                 }
             # "auto" = no params, backend picks best available (default: libaio)
 

@@ -22,9 +22,6 @@ if has_posix_plugin
     if has_io_uring
         posix_test_compile_defs += ['-DHAVE_LIBURING']
     endif
-    if has_posix_aio
-        posix_test_compile_defs += ['-DHAVE_POSIXAIO']
-    endif
 
     nixl_posix_app = executable('nixl_posix_test', 'nixl_posix_test.cpp',
                                 dependencies: [nixl_dep, nixl_infra,

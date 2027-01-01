@@ -56,9 +56,7 @@ public:
     /** Cancel I/Os owned by @p ctx synchronously when possible; return the number of async
      * cancellations that will invoke @p clb. */
     virtual unsigned
-    cancel(void *ctx, nixlPosixIOQueueCancelDoneCb clb) {
-        return 0;
-    }
+    cancel(void *ctx, nixlPosixIOQueueCancelDoneCb clb) = 0;
 
     static std::unique_ptr<nixlPosixIOQueue>
     instantiate(std::string_view io_queue_type, uint32_t ios_pool_size, uint32_t kernel_queue_size);

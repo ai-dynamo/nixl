@@ -87,15 +87,13 @@ getIoQueueType(const nixl_b_params_t *custom_params) {
         }
         if (!selected.empty()) {
             throw std::invalid_argument(
-                "POSIX I/O queue parameters use_aio, use_uring, and use_posix_aio are "
-                "mutually exclusive");
+                "POSIX I/O queue parameters use_aio and use_uring are mutually exclusive");
         }
         selected = queue_type;
     };
 
     select("use_aio", "AIO");
     select("use_uring", "URING");
-    select("use_posix_aio", "POSIXAIO");
     return selected.empty() ? nixlPosixIOQueue::getDefaultIoQueueType() : selected;
 }
 
@@ -264,9 +262,6 @@ nixlPosixEngine::getPluginParams() {
 #endif
 #ifdef HAVE_LIBURING
     params["use_uring"] = "false";
-#endif
-#ifdef HAVE_POSIXAIO
-    params["use_posix_aio"] = "false";
 #endif
     return params;
 }
