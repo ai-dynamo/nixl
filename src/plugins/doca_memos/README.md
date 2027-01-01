@@ -52,6 +52,7 @@ The DOCA_MEMOS plugin enables high-performance key-value operations (store, retr
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `num_tasks` | Maximum number of concurrent tasks in the DOCA task pool (clamped to `doca_kv_io_cap_get_max_tasks()`) | `8192` |
+| `chunk_size` | Chunk bytes; zero selects automatic discovery. Nonzero overrides are capped by discovered limits. | `0` |
 | `nguid` | 32-character hex NVMe namespace NGUID passed to `doca_kv_dev_create_attr_set_nguid()` | all zeros |
 | `convert_key_to_128bit` | When `true`, non-empty `OBJ_SEG` `metaInfo` strings are converted to a 16-byte unkeyed Blake2b digest instead of being parsed as hex | `false` |
 
@@ -290,6 +291,60 @@ The `num_tasks` parameter controls the DOCA task pool size:
 - Leave `metaInfo` empty to use raw `devId` bytes. This is useful when the caller already has a numeric object identifier.
 - In default mode, pass hex strings for explicit binary keys.
 - Use `convert_key_to_128bit=true` when application object names may exceed 16 bytes or when all string keys should map to fixed-width 128-bit keys.
+
+## Large-value chunking
+
+The backend splits a logical READ or WRITE into contiguous NVMe-KV operations
+over the registered buffer. Chunk zero keeps the resolved key K. Continuation
+keys are BLAKE2b-128 digests of
+`"nixl-memos-chunk-v1" || key_length_u8 || K || chunk_index_le64`.
+There is no payload copy or per-object layout metadata.
+
+- **Sizing:** Automatic sizing uses the smaller of the namespace maximum
+  value length (MXVL) and `max_hw_sectors_kb` from the NVMe queue. Standard
+  `/dev/ngXnY` and `/dev/nvmeXnY` names and resolvable aliases are supported.
+  With no queue limit, supply an explicit transport-safe `chunk_size`. The
+  backend caps explicit values by MXVL and any discovered byte limit. An MXVL
+  of zero fails initialization.
+- **Completion:** All physical chunks must succeed for the logical transfer to
+  succeed. A missing chunk fails READ with `NIXL_ERR_BACKEND`. EXIST checks
+  chunk zero only.
+- **Cache layout:** Writers and readers must use the same effective chunk
+  size. Use a fresh key space when changing chunk size or switching from
+  unsplit large values. There is no migration, length or generation validation,
+  rollback, or stale-chunk cleanup. Concurrent writes or partial failures can
+  leave mixed values. A failed READ may have modified part of the buffer.
+- **Key space:** The format assumes independently generated application keys.
+  Continuation keys share that space. In raw key mode a caller can deliberately
+  overwrite a continuation, and a subsequent READ can succeed with mixed data.
+
+### Validate chunking
+
+Run the `doca_memos` Meson suite in a non-release test build with compatible
+DOCA KV headers and the `DOCA_MEMOS` plugin enabled. The suite uses mocks to
+check byte-for-byte round trips, short tails, missing chunks, discovery and
+overrides, and cancellation and request reuse in both progress modes.
+The CMX mock CI run uses 1 MiB chunks for 4 MiB READ and WRITE requests.
+
+For a live smoke test, point NIXLBench at the build's plugin and an approved
+NVMe-KV namespace with fresh keys. Reserve hugepages before running:
+
+```bash
+NIXL_LOG_LEVEL=DEBUG nixlbench --backend=DOCA_MEMOS --op_type=READ \
+  --doca_memos_device_name="$KV_DEVICE" --doca_memos_nguid="$NGUID" \
+  --total_buffer_size=67108864 --start_block_size=16777216 --max_block_size=16777216 \
+  --start_batch_size=2 --max_batch_size=2 --num_threads=1 \
+  --storage_enable_direct=true --use_hugepages=true \
+  --num_iter=10 --warmup_iter=1 --large_blk_iter_ftr=1 --enable_pt=false
+```
+
+Read the effective chunk size C from the initialization log. Repeat with
+aligned object sizes C/2, C, 2C, 2C plus a short tail, and 3C, adjusting the
+buffer to at least four times the object size for batch 2. Verify the physical
+task counts with and without `--enable_pt`. At 3C and batch 2,
+`--doca_memos_num_tasks=2` exercises backpressure with six physical tasks.
+NIXLBench verifies completion. Use a client that compares payload bytes for
+live integrity validation. Direct FIO bypasses this backend.
 
 ## Limitations
 
