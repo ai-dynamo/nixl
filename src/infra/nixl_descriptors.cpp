@@ -19,9 +19,10 @@
 #include <iterator>
 #include <stdexcept>
 #include <iostream>
+#include <unordered_map>
 
 #include "nixl_descriptors.h"
-#include "mem_section.h"
+#include "section_desc.h"
 #include "backend/backend_aux.h"
 #include "serdes/serdes.h"
 #include "common/nixl_log.h"

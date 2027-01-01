@@ -53,12 +53,25 @@ public:
   nixl_status_t connect(const std::string &remote_agent) override;
   nixl_status_t disconnect(const std::string &remote_agent) override;
   nixl_status_t unloadMD(nixlBackendMD *input) override;
-  nixl_status_t prepXfer(const nixl_xfer_op_t &operation,
-                         const nixl_meta_dlist_t &local,
-                         const nixl_meta_dlist_t &remote,
-                         const std::string &remote_agent,
-                         nixlBackendReqH *&handle,
-                         const nixl_opt_b_args_t *opt_args) const override;
+  nixl_status_t
+  prepXfer(const nixl_xfer_op_t &operation,
+           const nixl_meta_dlist_t &local,
+           const nixl_meta_dlist_t &remote,
+           const std::string &remote_agent,
+           nixlBackendReqH *&handle,
+           const nixl_opt_b_args_t *opt_args) const override;
+
+  nixlXferPrepResult
+  prepXfer(nixl_xfer_op_t operation,
+           const nixlXferDescs &descs,
+           const std::string &remote_agent,
+           nixlBackendReqH *&handle,
+           const nixl_opt_b_args_t *opt_args) const override {
+      assert(sharedState > 0);
+      gmock_backend_engine->observeTraceContext(opt_args);
+      return gmock_backend_engine->prepRawXfer(operation, descs, remote_agent, handle, opt_args);
+  }
+
   nixl_status_t postXfer(const nixl_xfer_op_t &operation,
                          const nixl_meta_dlist_t &local,
                          const nixl_meta_dlist_t &remote,

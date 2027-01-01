@@ -22,6 +22,10 @@ mock_backend_plugin = shared_library('MOCK_BACKEND', mock_backend_sources,
                name_prefix: 'libplugin_',
                install: true,
                install_dir: plugin_install_dir)
+# An agent needs distinct backend names to exercise fallback.
+custom_target('mock_fallback', input: mock_backend_plugin, output: 'libplugin_MOCK_FALLBACK.so',
+              command: ['ln', '-sf', '@PLAINNAME@', '@OUTPUT@'],
+              install: true, install_dir: plugin_install_dir)
 run_command('sh', '-c',
             'echo "MOCK_BACKEND=' + mock_backend_plugin.full_path() + '" >> ' + plugin_build_dir + '/pluginlist',
                 check: true

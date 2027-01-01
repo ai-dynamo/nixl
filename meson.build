@@ -721,6 +721,7 @@ if get_option('install_headers')
   install_headers('src/api/cpp/backend/backend_xfer_descs.h', install_dir: prefix_inc + '/backend')
   install_headers('src/api/cpp/backend/backend_plugin.h', install_dir: prefix_inc + '/backend')
   install_headers('src/infra/mem_section.h', install_dir: prefix_inc)
+  install_headers('src/infra/section_desc.h', install_dir: prefix_inc)
   install_headers('src/core/telemetry/telemetry_event.h', install_dir: prefix_inc)
 
 endif

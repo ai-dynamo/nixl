@@ -18,7 +18,6 @@
 #include "absl/cleanup/cleanup.h"
 #include <map>
 #include <algorithm>
-#include <limits>
 #include <iostream>
 #include "nixl.h"
 #include "nixl_descriptors.h"
@@ -28,31 +27,6 @@
 #include "serdes/serdes.h"
 
 /*** Class nixlMemSection implementation ***/
-
-namespace {
-uintptr_t
-rangeEnd(const nixlBasicDesc &desc) noexcept {
-    const uintptr_t max_addr = std::numeric_limits<uintptr_t>::max();
-    return desc.len == SIZE_MAX ? max_addr : desc.addr + desc.len;
-}
-
-bool
-coversWithEnd(const nixlBasicDesc &covering,
-              const uintptr_t covering_end,
-              const nixlBasicDesc &query) noexcept {
-    const uintptr_t query_end = query.addr + query.len;
-    return covering.devId == query.devId && covering.addr <= query.addr &&
-        query_end >= query.addr && query_end <= covering_end;
-}
-
-bool
-coversFollowingWithEnd(const nixlBasicDesc &covering,
-                       const uintptr_t covering_end,
-                       const nixlBasicDesc &query) noexcept {
-    const uintptr_t query_end = query.addr + query.len;
-    return covering.devId == query.devId && query_end >= query.addr && query_end <= covering_end;
-}
-} // namespace
 
 nixlSecDescList &
 nixlMemSection::emplace(const nixl_mem_t nixl_mem, nixlBackendEngine *backend) {
@@ -80,6 +54,12 @@ nixlMemSection::queryBackends(const nixl_mem_t mem) const noexcept {
     return &memToBackend[mem];
 }
 
+const nixlSecDescList *
+nixlMemSection::queryDescList(nixl_mem_t mem, nixlBackendEngine *backend) const {
+    const auto it = sectionMap.find({mem, backend});
+    return it == sectionMap.end() ? nullptr : &it->second;
+}
+
 nixl_status_t nixlMemSection::populate (const nixl_xfer_dlist_t &query,
                                         nixlBackendEngine* backend,
                                         nixl_meta_dlist_t &resp) const {
@@ -88,49 +68,20 @@ nixl_status_t nixlMemSection::populate (const nixl_xfer_dlist_t &query,
         return NIXL_ERR_INVALID_PARAM;
     }
 
-    const section_key_t sec_key(query.getType(), backend);
-    const auto it = sectionMap.find(sec_key);
-    if (it == sectionMap.end()) {
+    const auto *regs = queryDescList(query.getType(), backend);
+    if (!regs) {
         return NIXL_ERR_NOT_FOUND;
     }
-
-    const nixlSecDescList &base = it->second;
 
     resp.clear();
     resp.reserve(query.descCount());
 
-    // Use logN search for the first element, instead of linear search
-    int s_index = base.getCoveringIndex(query[0]);
-    if (s_index < 0) {
-        return NIXL_ERR_UNKNOWN;
-    }
-    const nixlSectionDesc *covering = &base[s_index];
-    resp.emplace(query[0].addr, query[0].len, query[0].devId, covering->metadataP);
-    uintptr_t covering_end = rangeEnd(*covering);
-
-    for (int i = 1; i < query.descCount(); ++i) {
-        if (query[i] < query[i - 1]) [[unlikely]] {
-            // Disorder in the list, resolve this element using logN search
-            s_index = base.getCoveringIndex(query[i]);
-            if (s_index < 0) [[unlikely]] {
-                resp.clear();
-                return NIXL_ERR_UNKNOWN;
-            }
-            covering = &base[s_index];
-            covering_end = rangeEnd(*covering);
-        } else if (!coversFollowingWithEnd(*covering, covering_end, query[i])) {
-            const int next = s_index + 1;
-            if (next < base.descCount() && base[next].covers(query[i])) {
-                s_index = next;
-            } else {
-                s_index = base.getCoveringIndex(query[i]);
-                if (s_index < 0) [[unlikely]] {
-                    resp.clear();
-                    return NIXL_ERR_UNKNOWN;
-                }
-            }
-            covering = &base[s_index];
-            covering_end = rangeEnd(*covering);
+    nixlSecLookup lookup(*regs);
+    for (int i = 0; i < query.descCount(); ++i) {
+        const nixlSectionDesc *covering = lookup.find(query[i]);
+        if (covering == nullptr) [[unlikely]] {
+            resp.clear();
+            return NIXL_ERR_UNKNOWN;
         }
 
         resp.emplace(query[i].addr, query[i].len, query[i].devId, covering->metadataP);
@@ -147,45 +98,35 @@ nixlMemSection::populate(const nixl_xfer_dlist_t &query,
         return NIXL_ERR_INVALID_PARAM;
     }
 
-    const section_key_t sec_key(query.getType(), backend);
-    const auto it = sectionMap.find(sec_key);
-    if (it == sectionMap.end()) {
+    const auto *regs = queryDescList(query.getType(), backend);
+    if (!regs) {
         return NIXL_ERR_NOT_FOUND;
     }
 
-    const nixlSecDescList &base = it->second;
     const int n = query.descCount();
 
     resp.clear();
 
-    int s_index = base.getCoveringIndex(query[0]);
-    if (s_index < 0) {
+    nixlSecLookup lookup(*regs);
+    const nixlSectionDesc *covering = lookup.find(query[0]);
+    if (covering == nullptr) {
         return NIXL_ERR_UNKNOWN;
     }
 
     nixlMetaStrideDesc current(
-        query[0].addr, query[0].len, query[0].devId, base[s_index].metadataP, query[0].len, 1);
-    uintptr_t covering_end = rangeEnd(base[s_index]);
+        query[0].addr, query[0].len, query[0].devId, covering->metadataP, query[0].len, 1);
     uintptr_t prev_addr = query[0].addr;
 
     for (int i = 1; i < n; ++i) {
         const nixlBasicDesc &it = query[i];
 
-        if (!coversWithEnd(base[s_index], covering_end, it)) [[unlikely]] {
-            const int next = s_index + 1;
-            if (next < base.descCount() && base[next].covers(it)) {
-                s_index = next;
-            } else {
-                s_index = base.getCoveringIndex(it);
-            }
-            if (s_index < 0) {
-                resp.clear();
-                return NIXL_ERR_UNKNOWN;
-            }
-            covering_end = rangeEnd(base[s_index]);
+        covering = lookup.find(it);
+        if (covering == nullptr) [[unlikely]] {
+            resp.clear();
+            return NIXL_ERR_UNKNOWN;
         }
 
-        nixlBackendMD *const meta = base[s_index].metadataP;
+        nixlBackendMD *const meta = covering->metadataP;
 
         bool extends;
         if ((it.len != current.len) || (it.devId != current.devId) || (meta != current.metadataP)) {

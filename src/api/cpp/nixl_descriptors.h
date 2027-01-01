@@ -118,16 +118,9 @@ public:
             return false;
         }
 
-        constexpr uintptr_t max_addr = std::numeric_limits<uintptr_t>::max();
-        // File-like section lists normalize len=0 to SIZE_MAX to represent an
-        // unbounded registration. Avoid adding that sentinel to a nonzero address.
-        if (len == SIZE_MAX) {
-            return query.len <= max_addr - query.addr;
-        }
-
-        // If this finite range wraps, end is below addr and therefore below
+        // If a finite range wraps, end is below addr and therefore below
         // query.addr. The first comparison also keeps the subtraction safe.
-        const uintptr_t end = addr + len;
+        const uintptr_t end = rangeEnd();
         return query.addr <= end && query.len <= end - query.addr;
     }
 
@@ -162,6 +155,17 @@ public:
      */
     void
     print(const std::string &suffix) const;
+
+    /**
+     * @brief Get the exclusive end of the descriptor's address range
+     *
+     * @return UINTPTR_MAX for unbounded registrations (len == SIZE_MAX),
+     *         otherwise addr + len, which wraps on overflow
+     */
+    [[nodiscard]] uintptr_t
+    rangeEnd() const noexcept {
+        return len == SIZE_MAX ? std::numeric_limits<uintptr_t>::max() : addr + len;
+    }
 };
 
 /**
