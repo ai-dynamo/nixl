@@ -119,6 +119,23 @@ class nixlAgent {
         createBackend (const nixl_backend_t &type,
                        const nixl_b_params_t &params,
                        nixlBackendH* &backend);
+
+        /**
+         * @brief  Instantiate a backend engine object without some of its capabilities.
+         *
+         * @param  type          Backend type
+         * @param  params        Backend specific parameters
+         * @param  exclude_caps  Capabilities to remove from the backend
+         * @param  backend [out] Backend handle for NIXL
+         * @return nixl_status_t NIXL_ERR_NOT_SUPPORTED if the backend still reports an excluded
+         *                       capability, NIXL_ERR_INVALID_PARAM if it has neither REMOTE nor
+         *                       LOCAL left, or another error code if the call was not successful
+         */
+        nixl_status_t
+        createBackend(const nixl_backend_t &type,
+                      const nixl_b_params_t &params,
+                      nixl_backend_capability_t exclude_caps,
+                      nixlBackendH *&backend);
         /**
          * @brief  Register a memory/storage with NIXL. If a list of backends hints is provided
          *         (via extra_params), the registration is limited to the specified backends.

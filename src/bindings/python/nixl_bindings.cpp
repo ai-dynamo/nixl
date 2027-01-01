@@ -760,11 +760,31 @@ PYBIND11_MODULE(_bindings, m) {
             "createBackend",
             [](nixlAgent &agent,
                const nixl_backend_t &type,
-               const nixl_b_params_t &initParams) -> uintptr_t {
+               const nixl_b_params_t &initParams,
+               const std::vector<std::string> &excludeCaps) -> uintptr_t {
+                auto exclude = nixl_backend_capability_t::NONE;
+                for (const auto &name : excludeCaps) {
+                    auto found = nixl_backend_capability_t::NONE;
+                    for (uint64_t bit = 1; bit != 0; bit <<= 1) {
+                        const auto flag = static_cast<nixl_backend_capability_t>(bit);
+                        if (name != "UNKNOWN" &&
+                            nixlEnumStrings::backendCapabilityStr(flag) == name) {
+                            found = flag;
+                            break;
+                        }
+                    }
+                    if (found == nixl_backend_capability_t::NONE) {
+                        throw nixlInvalidParamError(("unknown capability: " + name).c_str());
+                    }
+                    exclude = exclude | found;
+                }
                 nixlBackendH *backend = nullptr;
-                throw_nixl_exception(agent.createBackend(type, initParams, backend));
+                throw_nixl_exception(agent.createBackend(type, initParams, exclude, backend));
                 return (uintptr_t)backend;
             },
+            py::arg("type"),
+            py::arg("initParams"),
+            py::arg("excludeCaps") = std::vector<std::string>{},
             py::call_guard<py::gil_scoped_release>())
         .def(
             "registerMem",

@@ -102,7 +102,9 @@ class nixlBackendEngine {
             : backendType(init_params->type),
               customParams(init_params->customParams ? *init_params->customParams :
                                                        nixl_b_params_t{}),
-              capabilities_(capabilities),
+              capabilities_(static_cast<nixl_backend_capability_t>(
+                  static_cast<uint64_t>(capabilities) &
+                  ~static_cast<uint64_t>(init_params->excludeCaps))),
               notifSink_(init_params->notifSink),
               localAgent(init_params->localAgent),
               enableTelemetry_(init_params->enableTelemetry_) {}
