@@ -40,8 +40,13 @@ public:
 
     explicit sglXfer(size_t capacity, bool save_remote_md = false);
 
+    // With local_strides, an entry may be strided local blocks to contiguous remote memory
     [[nodiscard]] nixlXferPrepResult
-    fill(const nixlXferDescs &descs, size_t worker_id);
+    fill(const nixlXferDescs &descs, size_t worker_id, bool local_strides);
+
+    // Makes the entry `count` local blocks of `block_len` bytes, `stride` bytes apart
+    void
+    setStrided(size_t entry, size_t block_len, size_t count, size_t stride);
 
     void
     bindRkeys(size_t worker_id, size_t offset, size_t count);
@@ -49,6 +54,11 @@ public:
     [[nodiscard]] size_t
     size() const noexcept {
         return size_;
+    }
+
+    [[nodiscard]] bool
+    hasStrides() const noexcept {
+        return counts_ != nullptr;
     }
 
     [[nodiscard]] const ucx_connection_ptr_t &
@@ -70,13 +80,20 @@ public:
 private:
     [[nodiscard]] ucp_dt_local_sgl_t
     localView(size_t offset) const noexcept {
-        return {
+        ucp_dt_local_sgl_t view = {
             .field_mask = UCP_DT_LOCAL_SGL_FIELD_BUFFERS | UCP_DT_LOCAL_SGL_FIELD_LENGTHS |
                 UCP_DT_LOCAL_SGL_FIELD_MEMHS,
             .buffers = localAddrs_ + offset,
             .lengths = lengths_ + offset,
             .memhs = memhs_ + offset,
         };
+        if (counts_ != nullptr) {
+            view.field_mask |= UCP_DT_LOCAL_SGL_FIELD_COUNTS | UCP_DT_LOCAL_SGL_FIELD_STRIDES;
+            view.lengths = blockLengths_ + offset;
+            view.counts = counts_ + offset;
+            view.strides = strides_ + offset;
+        }
+        return view;
     }
 
     [[nodiscard]] ucp_dt_remote_sgl_t
@@ -90,6 +107,10 @@ private:
         };
     }
 
+    // Local block geometry of the entries from blocksEnd_ to `end`, which are contiguous
+    void
+    setContiguous(size_t end) noexcept;
+
     static constexpr size_t num_fields = 5;
 
     std::unique_ptr<std::byte[]> storage_;
@@ -99,6 +120,14 @@ private:
     ucp_mem_h *memhs_;
     ucp_rkey_h *rkeys_;
     nixlUcxPublicMetadata **remoteMds_ = nullptr;
+    // Local block geometry of every entry, allocated at the first strided one. lengths_ keeps
+    // the bytes of each entry for the remote side.
+    std::unique_ptr<size_t[]> blocks_;
+    size_t *blockLengths_ = nullptr;
+    size_t *counts_ = nullptr;
+    size_t *strides_ = nullptr;
+    size_t blocksEnd_ = 0;
+    size_t capacity_;
     size_t size_ = 0;
     ucx_connection_ptr_t conn_;
 };

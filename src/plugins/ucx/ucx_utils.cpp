@@ -63,6 +63,34 @@ validateBinding() {
     return false;
 }
 
+bool
+sglStridesSupported() noexcept {
+#ifdef HAVE_UCX_SGL_API
+    // Only a UCX that transfers both blocks counts them in the packed size.
+    void *buffer = nullptr;
+    const size_t length = 1;
+    const size_t count = 2;
+    const size_t stride = 2;
+    const ucp_dt_local_sgl_t sgl = {
+        .field_mask = UCP_DT_LOCAL_SGL_FIELD_BUFFERS | UCP_DT_LOCAL_SGL_FIELD_LENGTHS |
+            UCP_DT_LOCAL_SGL_FIELD_COUNTS | UCP_DT_LOCAL_SGL_FIELD_STRIDES,
+        .buffers = &buffer,
+        .lengths = &length,
+        .counts = &count,
+        .strides = &stride,
+    };
+    ucp_datatype_attr_t attr = {
+        .field_mask = UCP_DATATYPE_ATTR_FIELD_PACKED_SIZE | UCP_DATATYPE_ATTR_FIELD_BUFFER |
+            UCP_DATATYPE_ATTR_FIELD_COUNT,
+        .buffer = &sgl,
+        .count = 1,
+    };
+    return ucp_dt_query(ucp_dt_make_sgl(), &attr) == UCS_OK && attr.packed_size == count * length;
+#else
+    return false;
+#endif
+}
+
 } // namespace nixl::ucx
 
 bool
