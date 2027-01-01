@@ -21,6 +21,7 @@ public:
     struct Args {
         // Templated arguments
         bool use_expanded_layout, allow_multiple_reduction, direct_only;
+        bool cache_peer_bases;
         int num_channels_per_sm;
         int num_max_scaleup_ranks;
         int hidden;
@@ -35,7 +36,6 @@ public:
         layout::CombineRecvBuffers buffer; void* send_buffer;
         const topology::EPTopology* topology;
         int num_reduced_tokens;
-        int num_combined_tokens;
         int num_max_tokens_per_rank;
 
         jit::LaunchArgs launch_args;
@@ -48,7 +48,7 @@ public:
 using namespace nixl::runtime::ep::elastic::adaptive;
 
 static void __instantiate_kernel() {
-    auto ptr = reinterpret_cast<void*>(&adaptive_combine_impl<%s, %s, %s, %d, %d, %d, %d, %d, %d, %d>);
+    auto ptr = reinterpret_cast<void*>(&adaptive_combine_impl<%s, %s, %s, %d, %d, %d, %d, %d, %d, %d, %s>);
 }
 )",
                            args.use_expanded_layout ? "true" : "false", args.allow_multiple_reduction ? "true" : "false",
@@ -59,7 +59,8 @@ static void __instantiate_kernel() {
                            args.hidden,
                            args.num_topk,
                            args.num_timeout_cycles,
-                           args.launch_args.num_threads / 32);
+                           args.launch_args.num_threads / 32,
+                           args.cache_peer_bases ? "true" : "false");
     }
 
     static void launch_impl(jit::KernelHandle kernel, const jit::LaunchConfigHandle& config, Args args) {
@@ -71,7 +72,6 @@ static void __instantiate_kernel() {
                                                  args.buffer, args.send_buffer,
                                                  args.topology,
                                                  args.num_reduced_tokens,
-                                                 args.num_combined_tokens,
                                                  args.num_max_tokens_per_rank));
     }
 };
@@ -95,18 +95,17 @@ static void launch_combine(void* x,
     // Direct-only combine fills shared memory independently; hybrid keeps dispatch's two warps per channel.
     const auto token_layout = get_combine_token_layout(hidden);
     const int num_warps = direct_only ? std::min<int>(num_smem_bytes / token_layout.get_num_bytes<true>(), 32) : 2 * num_channels_per_sm;
-    EP_HOST_ASSERT(num_warps * token_layout.get_num_bytes<true>() <= num_smem_bytes and
+    EP_HOST_ASSERT(num_warps > 0 and num_warps * token_layout.get_num_bytes<true>() <= num_smem_bytes and
                    "The combine block's per-warp token buffers exceed the available shared memory");
-    EP_HOST_ASSERT(num_max_scaleup_ranks <= num_warps * 32 and
-                   "The combine block has fewer threads than the declared scale-up positions: "
-                   "use a smaller hidden dimension or declare fewer scale-up positions");
 
     // Generate, build and launch
     const auto num_threads = num_warps * 32;
+    constexpr int kPeerCacheThreshold = 512;
     const CombineRuntime::Args args = {
         .use_expanded_layout = use_expanded_layout,
         .allow_multiple_reduction = allow_multiple_reduction,
         .direct_only = direct_only,
+        .cache_peer_bases = not direct_only and num_combined_tokens <= kPeerCacheThreshold,
         .num_channels_per_sm = num_channels_per_sm,
         .num_max_scaleup_ranks = num_max_scaleup_ranks,
         .hidden = hidden,
@@ -119,7 +118,6 @@ static void launch_combine(void* x,
         .buffer = buffer, .send_buffer = send_buffer,
         .topology = topology,
         .num_reduced_tokens = num_reduced_tokens,
-        .num_combined_tokens = num_combined_tokens,
         .num_max_tokens_per_rank = num_max_tokens_per_rank,
         // NOTES: make cluster dim 2 to overlap with clustered computation kernels
         .launch_args = jit::LaunchArgs(num_launch_sms, num_threads, num_smem_bytes, 2, true)
@@ -143,6 +141,7 @@ public:
         // Parameters
         nv_bfloat16* combined_x;
         topk_idx_t* combined_topk_idx;
+        uint8_t* token_result_imm_completions;
         layout::CombineRecvBuffers buffer;
         void* bias_0;
         void* bias_1;
@@ -177,6 +176,7 @@ static void __instantiate_kernel() {
         EP_CUDA_UNIFIED_CHECK(jit::launch_kernel(kernel, config,
                                                  args.combined_x,
                                                  args.combined_topk_idx,
+                                                 args.token_result_imm_completions,
                                                  args.buffer,
                                                  args.bias_0, args.bias_1,
                                                  args.num_combined_tokens,
@@ -187,6 +187,7 @@ static void __instantiate_kernel() {
 
 static void launch_combine_reduce_epilogue(void* combined_x,
                                            topk_idx_t* combined_topk_idx,
+                                           uint8_t* token_result_imm_completions,
                                            int num_combined_tokens, int num_max_tokens_per_rank,
                                            int hidden,
                                            int num_experts_per_rank, int num_topk,
@@ -205,6 +206,9 @@ static void launch_combine_reduce_epilogue(void* combined_x,
     const auto num_warps = std::min<int>(num_smem_bytes / token_layout.get_num_bytes<false>(), 32);
     const auto num_threads = num_warps * 32;
 
+    // Each hybrid forwarding channel needs at least one epilogue warp to poll its CQ.
+    const int num_blocks = direct_only ? num_sms : std::max(num_sms, math::ceil_div(num_launch_sms * num_channels_per_sm, num_warps));
+
     // Generate, build and launch
     const CombineReduceEpilogueRuntime::Args args = {
         .use_expanded_layout = use_expanded_layout,
@@ -217,12 +221,13 @@ static void launch_combine_reduce_epilogue(void* combined_x,
         .num_timeout_cycles = num_timeout_cycles,
         .combined_x = static_cast<nv_bfloat16*>(combined_x),
         .combined_topk_idx = combined_topk_idx,
+        .token_result_imm_completions = token_result_imm_completions,
         .buffer = buffer,
         .bias_0 = bias_0, .bias_1 = bias_1,
         .num_combined_tokens = num_combined_tokens,
         .topology = topology,
         .num_max_tokens_per_rank = num_max_tokens_per_rank,
-        .launch_args = jit::LaunchArgs(num_sms, num_threads, num_smem_bytes, 1, false, true)
+        .launch_args = jit::LaunchArgs(num_blocks, num_threads, num_smem_bytes, 1, false, true)
     };
     const auto code = CombineReduceEpilogueRuntime::generate(args);
     const auto runtime = jit::compiler->build("adaptive_combine_reduce_epilogue", code);

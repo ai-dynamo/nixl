@@ -253,7 +253,7 @@ and DOCA SDK, then use one common core/NIXLBench executable and switch only
 `NIXL_PLUGIN_DIR`. Use two GPUs with MPS off. Set `GPU`, `OOB_PORT`, `NIC`,
 `IFACE`, `GID` and `ASIO_PORT` for your system; each worker gets a different GPU
 and OOB port, but the same ASIO address/port and remaining options. Start the
-first worker before the second:
+initiator worker (rank 0, listener) before the target worker (rank 1):
 
 ```bash
 CUDA_VISIBLE_DEVICES="$GPU" CUDA_MODULE_LOADING=EAGER CUDA_DEVICE_MAX_CONNECTIONS=8 \

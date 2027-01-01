@@ -13,6 +13,8 @@ CI_FILES=(
     ".ci/scripts/common.sh"
     "contrib/Dockerfile"
     "contrib/Dockerfile.manylinux"
+    "contrib/build-webrtc.sh"
+    "contrib/webrtc.patch"
     "contrib/doca.env"
     "benchmark/nixlbench/contrib/Dockerfile"
 )

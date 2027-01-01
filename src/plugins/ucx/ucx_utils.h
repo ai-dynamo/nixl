@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -51,6 +51,8 @@ inline constexpr std::string_view nixl_ucx_vram_memtype_hint_param_name = "ucx_v
 inline constexpr std::string_view nixl_ucx_num_device_channels_param_name =
     "ucx_num_device_channels";
 inline constexpr unsigned nixl_ucx_default_num_device_channels = 4;
+inline constexpr std::string_view nixl_ucx_max_notif_per_channel_param_name =
+    "ucx_max_notif_per_channel";
 inline constexpr std::string_view nixl_ucx_device_api_param_name = "device_api";
 
 namespace nixl::ucx {
@@ -208,6 +210,9 @@ public:
     friend class nixlUcxEp;
 };
 
+[[nodiscard]] unsigned
+nixlUcxRuntimeVersion() noexcept;
+
 class nixlUcxContext {
 private:
     /* Local UCX stuff */
@@ -232,7 +237,8 @@ public:
         bool prog_thread,
         unsigned long num_workers,
         nixl_thread_sync_t sync_mode,
-        size_t num_device_channels,
+        std::optional<size_t> num_device_channels,
+        std::optional<uint32_t> max_notif_per_channel = std::nullopt,
         const std::string &engine_conf = "",
         const std::string &name = "",
         nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy = nixl_ucx_vram_memtype_hint_t::AUTO,
@@ -268,9 +274,6 @@ public:
 
 std::ostream &
 operator<<(std::ostream &os, const nixlUcxContext &ctx);
-
-[[nodiscard]] bool
-nixlUcxMtLevelIsSupported(const nixl::ucx::mt_mode_t) noexcept;
 
 class nixlUcxWorker {
 public:
@@ -341,6 +344,8 @@ public:
 private:
     [[nodiscard]] ucp_worker *
     createUcpWorker(const nixlUcxContext &) const;
+    void
+    checkThreadMode(const nixlUcxContext &) const;
 
     const std::string name_;
     const std::unique_ptr<ucp_worker, void (*)(ucp_worker *)> worker;

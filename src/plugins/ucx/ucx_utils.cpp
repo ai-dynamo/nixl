@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -82,8 +82,8 @@ get_ucx_backend_common_options() {
     params.emplace(nixl_ucx_err_handling_param_name, ucx_err_mode_to_string(ucx_err_mode()));
     params.emplace(nixl_ucx_vram_memtype_hint_param_name,
                    ucx_vram_memtype_hint_to_string(nixl_ucx_vram_memtype_hint_t::AUTO));
-    params.emplace(nixl_ucx_num_device_channels_param_name,
-                   std::to_string(nixl_ucx_default_num_device_channels));
+    params.emplace(nixl_ucx_num_device_channels_param_name, "");
+    params.emplace(nixl_ucx_max_notif_per_channel_param_name, "");
     return params;
 }
 
@@ -512,40 +512,24 @@ nixlUcxEp::writeSgl(const ucp_dt_local_sgl_t &local,
 }
 #endif
 
-bool
-nixlUcxMtLevelIsSupported(const nixl::ucx::mt_mode_t mt_type) noexcept {
-    ucp_lib_attr_t attr;
-    attr.field_mask = UCP_LIB_ATTR_FIELD_MAX_THREAD_LEVEL;
-    ucp_lib_query(&attr);
-
-    switch (mt_type) {
-    case nixl::ucx::mt_mode_t::SINGLE:
-        return attr.max_thread_level >= UCS_THREAD_MODE_SERIALIZED;
-    case nixl::ucx::mt_mode_t::CONTEXT:
-    case nixl::ucx::mt_mode_t::WORKER:
-        return attr.max_thread_level >= UCS_THREAD_MODE_MULTI;
-    }
-    NIXL_FATAL << "invalid mt type: " << toInteger(mt_type);
-    std::terminate();
+unsigned
+nixlUcxRuntimeVersion() noexcept {
+    static const unsigned version = [] {
+        unsigned major_version, minor_version, release_number;
+        ucp_get_version(&major_version, &minor_version, &release_number);
+        const unsigned packed = UCP_VERSION(major_version, minor_version);
+        if (packed < UCP_VERSION(1, 19)) {
+            NIXL_WARN << "UCX version is " << major_version << '.' << minor_version << '.'
+                      << release_number
+                      << " which is less than 1.19, CUDA support is limited, including"
+                      << " the lack of support for multi-GPU within a single process.";
+        }
+        return packed;
+    }();
+    return version;
 }
 
 namespace {
-
-[[nodiscard]] unsigned
-makeUcpVersion() noexcept {
-    unsigned major_version, minor_version, release_number;
-    ucp_get_version(&major_version, &minor_version, &release_number);
-    const unsigned version = UCP_VERSION(major_version, minor_version);
-
-    if (version < UCP_VERSION(1, 19)) {
-        NIXL_WARN << "UCX version is " << major_version << '.' << minor_version << '.'
-                  << release_number
-                  << " which is less than 1.19, CUDA support is limited, including"
-                  << " the lack of support for multi-GPU within a single process.";
-    }
-
-    return version;
-}
 
 [[nodiscard]] nixl::ucx::mt_mode_t
 makeMtType(const bool prog_thread, const nixl_thread_sync_t sync_mode) noexcept {
@@ -614,7 +598,8 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
                                bool prog_thread,
                                unsigned long num_workers,
                                nixl_thread_sync_t sync_mode,
-                               size_t num_device_channels,
+                               std::optional<size_t> num_device_channels,
+                               std::optional<uint32_t> max_notif_per_channel,
                                const std::string &engine_config,
                                const std::string &name,
                                nixl_ucx_vram_memtype_hint_t vram_mem_type_hint_policy,
@@ -622,7 +607,7 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
                                [[maybe_unused]] bool device_api,
                                std::optional<ucs_memory_type_t> required_device_type)
     : mtType_(makeMtType(prog_thread, sync_mode)),
-      ucpVersion_(makeUcpVersion()),
+      ucpVersion_(nixlUcxRuntimeVersion()),
       name_(name),
       vramMemTypeHintPolicy_(vram_mem_type_hint_policy) {
 
@@ -678,8 +663,17 @@ nixlUcxContext::nixlUcxContext(const std::vector<std::string> &devs,
     config.modify("RC_FENCE", "none");
 
     if (!required_device_type && ucpVersion_ >= UCP_VERSION(1, 21)) {
-        config.modify("RC_GDA_NUM_CHANNELS", std::to_string(num_device_channels));
+        if (num_device_channels) {
+            config.modifyAlways("RC_GDA_NUM_CHANNELS", std::to_string(*num_device_channels));
+        } else {
+            config.modify("RC_GDA_NUM_CHANNELS",
+                          std::to_string(nixl_ucx_default_num_device_channels));
+        }
         config.modify("MAX_HCA_PER_GPU", "auto");
+    }
+
+    if (!required_device_type && ucpVersion_ >= UCP_VERSION(1, 24) && max_notif_per_channel) {
+        config.modifyAlways("RC_GDA_MAX_NOTIF_PER_CHANNEL", std::to_string(*max_notif_per_channel));
     }
 
     if (ucpVersion_ >= UCP_VERSION(1, 22)) {
@@ -853,6 +847,26 @@ nixlUcxWorker::createUcpWorker(const nixlUcxContext &ctx) const {
     return worker;
 }
 
+void
+nixlUcxWorker::checkThreadMode(const nixlUcxContext &ctx) const {
+    ucp_worker_attr_t attr;
+    attr.field_mask = UCP_WORKER_ATTR_FIELD_THREAD_MODE;
+    const ucs_status_t status = ucp_worker_query(worker.get(), &attr);
+    if (status != UCS_OK) {
+        throw std::runtime_error("Unable to query thread mode of UCX worker " + name_ + ": " +
+                                 ucs_status_string(status));
+    }
+
+    // UCX built without multi-threading support creates the worker with a weaker mode
+    const ucs_thread_mode_t required = toUcsThreadModeChecked(ctx.mtType_);
+    if (attr.thread_mode < required) {
+        throw std::runtime_error("UCX worker " + name_ + " needs thread mode " +
+                                 ucs_thread_mode_names[required] + " but got " +
+                                 ucs_thread_mode_names[attr.thread_mode] +
+                                 ", UCX must be built with --enable-mt");
+    }
+}
+
 std::ostream &
 operator<<(std::ostream &os, const nixlUcxWorker &worker) {
     return os << "nixlUcxWorker " << worker.getName();
@@ -865,6 +879,7 @@ nixlUcxWorker::nixlUcxWorker(const nixlUcxContext &ctx,
       worker(createUcpWorker(ctx), &ucp_worker_destroy),
       err_handling_mode_(err_handling_mode),
       id_(id) {
+    checkThreadMode(ctx);
     NIXL_DEBUG << *this << ": created ucp worker " << worker.get();
 }
 

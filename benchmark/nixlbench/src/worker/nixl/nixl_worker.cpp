@@ -483,6 +483,8 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         std::cout << "DAOS backend: pool=" << xferBenchConfig::daos_pool
                   << ", container=" << xferBenchConfig::daos_container
                   << ", event queues=" << xferBenchConfig::daos_num_event_queues << std::endl;
+    } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_TCPXO)) {
+        std::cout << "TCPXO backend" << std::endl;
     } else {
         std::cerr << "Unsupported NIXLBench backend: " << xferBenchConfig::backend << std::endl;
         exit(EXIT_FAILURE);
@@ -2084,6 +2086,7 @@ prepareSlot(nixlAgent *agent,
                 slot.indices.resize(ld.descCount());
                 std::iota(slot.indices.begin(), slot.indices.end(), 0);
             }
+            params.skipDescMerge = xferBenchConfig::skip_desc_merge;
             rc = agent->makeXferReq(op,
                                     *slot.prep_local_dlist,
                                     slot.indices,
