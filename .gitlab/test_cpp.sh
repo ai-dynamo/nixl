@@ -157,6 +157,8 @@ else
     echo "WQS plugin not built; skipping WQS unit tests"
 fi
 
+if [ -x ./bin/uccl_init ]; then ./bin/uccl_init; fi
+
 # DOCA telemetry exporter tests: present only when built with the DOCA SDK
 # (TELEMETRY_DOCA). Self-contained - each binds a free loopback port via
 # findFreePort(); the DOCA telemetry exporter libs resolve through ldconfig.

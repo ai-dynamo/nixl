@@ -74,6 +74,10 @@ nixlUcclEngine::nixlUcclEngine(const nixlBackendInitParams *init_params)
     const size_t num_cpus = nixl::getBackendParamDefaulted(custom_params, "num_cpus", 4u);
     const bool in_python = nixl::getBackendParamDefaulted(custom_params, "in_python", true);
     engine_ = uccl_engine_create(num_cpus, in_python);
+    if (!engine_) {
+        initErr = true;
+        return;
+    }
     NIXL_DEBUG << "UCCL engine created";
 
     listener_thread_ = std::thread(&nixlUcclEngine::startListener, this);
