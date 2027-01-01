@@ -24,6 +24,11 @@ struct WorkspaceLayout {
     // so that one buffer can be reused for all cases
     static constexpr int kNumMaxExperts = 2048;
 
+    // Host channel selection and the JIT kernel need the same bound before the AFD roster is known.
+    __host__ __device__ static constexpr int expert_capacity(int max_ranks, int experts_per_rank) {
+        return std::min(max_ranks * experts_per_rank, kNumMaxExperts);
+    }
+
     __forceinline__ __device__ __host__
     explicit WorkspaceLayout(void* workspace): workspace(workspace) {}
 
@@ -349,6 +354,12 @@ struct BufferLayout {
         return token_buffer;
     }
 };
+
+// Hybrid AFD lays out the RDMA relay inbox first on every role, followed by the FFN token inbox.
+__host__ __device__ __forceinline__ BufferLayout<false>
+dispatch_relay_layout(const TokenLayout &token, int domains, int channels, int capacity, void *base) {
+    return {token, domains, channels * math::ceil_div(capacity, channels), base};
+}
 
 // The dispatch handle records one collective decision so every sender and the reducer use the same stride.
 struct CombineRecvBuffers {

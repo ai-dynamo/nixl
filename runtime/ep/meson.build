@@ -171,7 +171,9 @@ py.extension_module(
     v2_ext_name,
     [
         'csrc/python_api.cpp',
-        'csrc/elastic/buffer.cpp',
+        'csrc/elastic/buffer_base.cpp',
+        'csrc/elastic/elastic_buffer.cpp',
+        'csrc/elastic/afd_buffer.cpp',
         'csrc/kernels/backend/nixl.cpp',
         'csrc/kernels/backend/nixl_device.cu',
     ],
@@ -207,7 +209,10 @@ py.install_sources(
 )
 py.install_sources(
     'python/buffers/__init__.py',
+    'python/buffers/_base.py',
+    'python/buffers/afd.py',
     'python/buffers/elastic.py',
+    'python/buffers/handle.py',
     subdir: join_paths(v2_install_dir, 'buffers'),
     pure: false,
 )

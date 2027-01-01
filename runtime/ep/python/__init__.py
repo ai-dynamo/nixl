@@ -12,6 +12,7 @@ import os
 import shutil
 import sys
 from contextlib import contextmanager
+from types import ModuleType
 
 import torch
 
@@ -37,7 +38,9 @@ def _rtld_deepbind_import():
 
 with _rtld_deepbind_import():
     _torch_mm = "".join(torch.__version__.split(".")[:2])
-    _C = importlib.import_module(f".nixl_ep_v2_cpp_torch{_torch_mm}", __package__)
+    _C: ModuleType = importlib.import_module(
+        f".nixl_ep_v2_cpp_torch{_torch_mm}", __package__
+    )
 sys.modules[f"{__package__}._C"] = _C
 
 
@@ -68,14 +71,18 @@ init_jit()
 from ._C import topk_idx_t as topk_idx_t  # noqa: E402,F401
 
 # Import APIs after initialization
+from .buffers.afd import AFDAttentionBuffer as AFDAttentionBuffer  # noqa: E402,F401
+from .buffers.afd import AFDFFNBuffer as AFDFFNBuffer  # noqa: E402,F401
 from .buffers.elastic import ElasticBuffer as ElasticBuffer  # noqa: E402,F401
-from .buffers.elastic import EPHandle as EPHandle  # noqa: E402,F401
+from .buffers.handle import EPHandle as EPHandle  # noqa: E402,F401
 
 # noinspection PyUnresolvedReferences
 from .utils.event import EventHandle as EventHandle  # noqa: E402,F401
 from .utils.event import EventOverlap as EventOverlap  # noqa: E402,F401
 
 __all__ = [
+    "AFDAttentionBuffer",
+    "AFDFFNBuffer",
     "ElasticBuffer",
     "EPHandle",
     "EventHandle",
