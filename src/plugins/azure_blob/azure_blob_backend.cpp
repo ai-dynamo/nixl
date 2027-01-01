@@ -186,7 +186,12 @@ nixlAzureBlobEngine::registerMem(const nixlBlobDesc &mem,
     if (nixl_mem == OBJ_SEG) {
         std::unique_ptr<nixlAzureBlobMetadata> blob_md = std::make_unique<nixlAzureBlobMetadata>(
             nixl_mem, mem.devId, mem.metaInfo.empty() ? std::to_string(mem.devId) : mem.metaInfo);
-        devIdToBlobName_[mem.devId] = blob_md->blobName;
+        const bool inserted = devIdToBlobName_.emplace(mem.devId, blob_md->blobName).second;
+        if (!inserted) {
+            NIXL_ERROR << "AZURE_BLOB requires a unique devId per blob (devId=" << mem.devId
+                       << " already registered)";
+            return NIXL_ERR_INVALID_PARAM;
+        }
         out = blob_md.release();
     } else {
         out = nullptr;

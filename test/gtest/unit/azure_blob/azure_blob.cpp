@@ -42,6 +42,7 @@ private:
     std::map<std::string, bool> keyOutcomes_;
     std::map<std::string, std::chrono::milliseconds> keyDelays_;
     std::set<std::string> keyErrors_;
+    std::string lastPutKey_;
 
 public:
     void
@@ -57,6 +58,11 @@ public:
     void
     setKeyOutcome(const std::string &key, bool success) {
         keyOutcomes_[key] = success;
+    }
+
+    [[nodiscard]] const std::string &
+    getLastPutKey() const {
+        return lastPutKey_;
     }
 
     void
@@ -80,6 +86,7 @@ public:
                  size_t data_len,
                  size_t offset,
                  put_blob_callback_t callback) override {
+        lastPutKey_ = key;
         pendingCallbacks_.push_back([callback, this]() { callback(simulateSuccess_); });
     }
 
@@ -507,6 +514,49 @@ TEST_F(azureBlobTestFixture, RegisterMemoryObjSegWithoutKey) {
 
     status = blobEngine_->deregisterMem(metadata);
     EXPECT_EQ(status, NIXL_SUCCESS);
+}
+
+TEST_F(azureBlobTestFixture, RegisterMemoryDuplicateObjDevId) {
+    std::vector<char> test_buffer(64, 'x');
+    nixlBlobDesc local_desc(
+        reinterpret_cast<uintptr_t>(test_buffer.data()), test_buffer.size(), 1, "");
+    nixlBackendMD *local_metadata = nullptr;
+    ASSERT_EQ(blobEngine_->registerMem(local_desc, DRAM_SEG, local_metadata), NIXL_SUCCESS);
+
+    constexpr uint64_t dev_id = 42;
+    nixlBlobDesc registered_desc(0, 512, dev_id, "test-blob-1");
+    nixlBlobDesc duplicate_desc(1024, 512, dev_id, "test-blob-2");
+    nixlBackendMD *registered_metadata = nullptr;
+    nixlBackendMD *duplicate_metadata = nullptr;
+    ASSERT_EQ(blobEngine_->registerMem(registered_desc, OBJ_SEG, registered_metadata),
+              NIXL_SUCCESS);
+    ASSERT_EQ(blobEngine_->registerMem(duplicate_desc, OBJ_SEG, duplicate_metadata),
+              NIXL_ERR_INVALID_PARAM);
+    EXPECT_EQ(duplicate_metadata, nullptr);
+
+    // A rejected duplicate must leave the original registration usable.
+    nixl_meta_dlist_t local_descs(DRAM_SEG);
+    nixl_meta_dlist_t remote_descs(OBJ_SEG);
+    local_descs.addDesc(nixlMetaDesc(local_desc.addr, local_desc.len, local_desc.devId));
+    remote_descs.addDesc(nixlMetaDesc(registered_desc.addr, test_buffer.size(), dev_id));
+
+    nixlBackendReqH *handle = nullptr;
+    ASSERT_EQ(blobEngine_->prepXfer(
+                  NIXL_WRITE, local_descs, remote_descs, initParams_.localAgent, handle, nullptr),
+              NIXL_SUCCESS);
+    ASSERT_EQ(blobEngine_->postXfer(
+                  NIXL_WRITE, local_descs, remote_descs, initParams_.localAgent, handle, nullptr),
+              NIXL_IN_PROG);
+    EXPECT_EQ(mockBlobClient_->getLastPutKey(), "test-blob-1");
+    mockBlobClient_->execAsync();
+    EXPECT_EQ(blobEngine_->checkXfer(handle), NIXL_SUCCESS);
+    blobEngine_->releaseReqH(handle);
+
+    // The devId can be registered again once the first registration is gone.
+    ASSERT_EQ(blobEngine_->deregisterMem(registered_metadata), NIXL_SUCCESS);
+    ASSERT_EQ(blobEngine_->registerMem(duplicate_desc, OBJ_SEG, duplicate_metadata), NIXL_SUCCESS);
+    ASSERT_EQ(blobEngine_->deregisterMem(duplicate_metadata), NIXL_SUCCESS);
+    ASSERT_EQ(blobEngine_->deregisterMem(local_metadata), NIXL_SUCCESS);
 }
 
 TEST_F(azureBlobTestFixture, RegisterMemoryDramSeg) {
