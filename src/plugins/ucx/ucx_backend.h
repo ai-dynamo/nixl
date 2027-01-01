@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -213,6 +213,9 @@ public:
     void releaseMemView(nixlMemViewH) const override;
 
 protected:
+    void
+    advertiseDedicatedWorkers();
+
     using worker_span_t = std::span<const std::unique_ptr<nixlUcxWorker>>;
 
     template<typename workerType, typename... argTypes>
