@@ -1002,14 +1002,14 @@ PYBIND11_MODULE(_bindings, m) {
             py::arg("custom_param") = py::bytes())
         .def(
             "estimateXferCost",
-            [](nixlAgent &agent, uintptr_t reqh) -> std::tuple<int64_t, int64_t, int> {
+            [](nixlAgent &agent, uintptr_t reqh) -> std::tuple<int64_t, int64_t, nixl_cost_t> {
                 std::chrono::microseconds duration;
                 std::chrono::microseconds err_margin;
                 nixl_cost_t method;
                 nixl_status_t ret = agent.estimateXferCost(
                     reinterpret_cast<const nixlXferReqH *>(reqh), duration, err_margin, method);
                 throw_nixl_exception(ret);
-                return std::make_tuple(duration.count(), err_margin.count(), int(method));
+                return std::make_tuple(duration.count(), err_margin.count(), method);
             },
             py::arg("req_handle"),
             py::call_guard<py::gil_scoped_release>())

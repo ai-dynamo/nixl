@@ -674,6 +674,33 @@ def test_scalar_tensor_transfer(two_agents):
             target.deregister_memory(target_reg)
 
 
+def test_estimate_xfer_cost_method(two_agents, backend_name):
+    if backend_name != "UCX":
+        pytest.skip("only the UCX backend estimates transfer costs")
+
+    source, target = two_agents
+    source_tensor = torch.ones(1024)
+    target_tensor = torch.zeros(1024)
+    source_reg = source.register_memory(source_tensor)
+    target_reg = target.register_memory(target_tensor)
+    source.add_remote_agent(target.get_agent_metadata())
+    handle = source.initialize_xfer(
+        "WRITE",
+        source.get_xfer_descs(source_tensor),
+        source.get_xfer_descs(target_tensor),
+        target.name,
+    )
+
+    try:
+        _, _, method = source.estimate_xfer_cost(handle)
+        assert method == "ANALYTICAL_BACKEND"
+    finally:
+        source.release_xfer_handle(handle)
+        source.remove_remote_agent(target.name)
+        source.deregister_memory(source_reg)
+        target.deregister_memory(target_reg)
+
+
 def test_noncontiguous_tensor(one_empty_agent):
     cont_tensor = torch.arange(8).reshape(2, 4)
     non_cont_tensor = torch.transpose(cont_tensor, 0, 1)
