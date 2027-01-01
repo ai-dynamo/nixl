@@ -695,6 +695,60 @@ TEST_F(objDoubleCallbackFixture, QueryMemDuplicateCallback) {
 }
 
 // ---------------------------------------------------------------------------
+// Shutdown tests
+// ---------------------------------------------------------------------------
+
+// Mock whose WRITEs keep running until request processing is disabled, like an
+// SDK client that retries against an unresponsive server.
+class retryingMockS3Client : public mockS3Client {
+private:
+    std::shared_ptr<Aws::Utils::Threading::Executor> executor_;
+    std::promise<void> started_;
+    std::promise<void> disabled_;
+
+public:
+    void
+    setExecutor(std::shared_ptr<Aws::Utils::Threading::Executor> executor) override {
+        executor_ = executor;
+    }
+
+    void
+    putObjectAsync(std::string_view, uintptr_t, size_t, size_t, put_object_callback_t callback)
+        override {
+        executor_->Submit([this, callback]() {
+            started_.set_value();
+            callback(disabled_.get_future().wait_for(std::chrono::seconds(5)) ==
+                     std::future_status::ready);
+        });
+        started_.get_future().wait();
+    }
+
+    void
+    disableRequestProcessing() override {
+        disabled_.set_value();
+    }
+};
+
+TEST(objShutdownTest, DisablesRequestProcessing) {
+    nixl_b_params_t custom_params;
+    nixlBackendInitParams init_params;
+    init_params.localAgent = "test-shutdown";
+    init_params.type = "OBJ";
+    init_params.customParams = &custom_params;
+    init_params.enableProgTh = false;
+    init_params.pthrDelay = 0;
+    init_params.syncMode = nixl_thread_sync_t::NIXL_THREAD_SYNC_RW;
+
+    auto client = std::make_shared<retryingMockS3Client>();
+    auto engine = std::make_unique<nixlObjEngine>(&init_params, client);
+
+    bool disabled = false;
+    client->putObjectAsync("key", 0, 0, 0, [&disabled](bool result) { disabled = result; });
+    engine.reset();
+    EXPECT_TRUE(disabled);
+}
+
+// ---------------------------------------------------------------------------
 // queryMem robustness tests
 // ---------------------------------------------------------------------------
 

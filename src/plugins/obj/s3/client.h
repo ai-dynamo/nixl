@@ -63,6 +63,9 @@ public:
     void
     checkObjectExistsAsync(std::string_view key, check_object_callback_t callback) override;
 
+    void
+    disableRequestProcessing() override;
+
 protected:
     std::unique_ptr<Aws::S3::S3Client> s3Client_;
     Aws::String bucketName_;
