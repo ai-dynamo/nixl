@@ -965,15 +965,19 @@ nixlLibfabricRail::progressCompletionQueue() {
     }
 
     // PT-owns-endpoint: drain pending posts AFTER processing completions
+    size_t posted = 0;
     if (progress_thread_enabled_) {
-        nixl_status_t status = drainPostQueue();
+        nixl_status_t status = drainPostQueue(posted);
         if (status != NIXL_SUCCESS) {
             NIXL_ERROR << "Failed to drain post-qeueu";
             return status;
         }
     }
 
-    return (ret > 0) ? NIXL_SUCCESS : NIXL_IN_PROG;
+    // With adaptive pacing (a waker is attached) posting counts as progress, so the progress
+    // thread does not sleep right after a post
+    const bool counts_as_progress = ret > 0 || (progress_waker_ && posted > 0);
+    return counts_as_progress ? NIXL_SUCCESS : NIXL_IN_PROG;
 }
 
 void
@@ -1313,6 +1317,12 @@ nixlLibfabricRail::postSend(uint64_t immediate_data, fi_addr_t dest_addr, nixlLi
                << " XFER_ID=" << NIXL_GET_XFER_ID_FROM_IMM(immediate_data)
                << " dest_addr=" << dest_addr << std::dec << " context=" << &req->ctx;
 
+    // Sends are posted from the calling thread, but the progress thread reaps their completions,
+    // the peer's reply, and clears FI_EAGAIN below: keep it awake for them.
+    if (progress_waker_) {
+        progress_waker_->kick();
+    }
+
     // Retry indefinitely until senddata succeeds or fails for all providers
     int ret = -FI_EAGAIN;
     int attempt = 0;
@@ -1382,12 +1392,15 @@ nixlLibfabricRail::postSend(uint64_t immediate_data, fi_addr_t dest_addr, nixlLi
 void
 nixlLibfabricRail::enqueuePost(const nixlLibfabricPostRequest &req) {
     post_ring_.push(req);
+    if (progress_waker_) {
+        progress_waker_->kick();
+    }
 }
 
 nixl_status_t
-nixlLibfabricRail::drainPostQueue() {
+nixlLibfabricRail::drainPostQueue(size_t &total_posted) {
     nixlLibfabricPostRequest pr;
-    int posted = 0;
+    size_t posted = 0;
 #if HAVE_CUDA
     // Applying the engine's CUDA context takes the engine's context lock, so a CUDA post reuses
     // the context that an earlier CUDA post of this drain applied, as long as:
@@ -1537,6 +1550,7 @@ nixlLibfabricRail::drainPostQueue() {
         }
     }
 
+    total_posted += posted;
     return NIXL_SUCCESS;
 }
 
