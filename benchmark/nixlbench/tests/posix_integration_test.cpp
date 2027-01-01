@@ -58,13 +58,16 @@ namespace {
     }
 
     int
-    runCommand(const std::string &arguments, const std::filesystem::path &log) {
+    runCommand(const std::string &arguments,
+               const std::filesystem::path &log,
+               const std::filesystem::path &cwd = {}) {
         const char *binary = std::getenv("NIXLBENCH_BINARY");
         if (binary == nullptr) {
             return -1;
         }
-        const std::string command =
-            shellQuote(binary) + " " + arguments + " >" + shellQuote(log.string()) + " 2>&1";
+        const std::string command = (cwd.empty() ? "" : "cd " + shellQuote(cwd.string()) + " && ") +
+            shellQuote(std::filesystem::absolute(binary).string()) + " " + arguments + " >" +
+            shellQuote(std::filesystem::absolute(log).string()) + " 2>&1";
         const int status = std::system(command.c_str());
         return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     }
@@ -194,6 +197,31 @@ namespace {
                   std::string::npos);
         EXPECT_EQ(raw_contents.find("POSIX kernel queue size (--posix_kernel_queue_size"),
                   std::string::npos);
+    }
+
+    TEST(PosixIntegrationTest, FileQueryReturnsHits) {
+        TemporaryDirectory directory;
+        ASSERT_FALSE(directory.path().empty());
+        const auto &path = directory.path();
+        const std::string query =
+            "--backend=POSIX --posix_api_type=POSIXAIO --op_type=QUERY --check_consistency "
+            "--total_buffer_size=65536 --start_block_size=4096 --max_block_size=4096 "
+            "--start_batch_size=4 --max_batch_size=4 --large_blk_iter_ftr=1 "
+            "--warmup_iter=2 --num_iter=4";
+
+        const auto generated_log = path / "generated.log";
+        ASSERT_EQ(runCommand(query + " --prepared_xfer --filepath=" + shellQuote(path.string()),
+                             generated_log),
+                  0)
+            << readFile(generated_log);
+
+        // A literal "rw:" filename must not switch FD registration to path mode.
+        const auto explicit_log = path / "explicit.log";
+        const auto command = query +
+            " --filenames='rw:first,second file' --num_files=2 "
+            "--num_threads=2 --randomize_location_mode=blockaligned "
+            "--reregister_mem";
+        ASSERT_EQ(runCommand(command, explicit_log, path), 0) << readFile(explicit_log);
     }
 
     TEST(PosixIntegrationTest, ShortPipelinesPassReadWriteConsistency) {
