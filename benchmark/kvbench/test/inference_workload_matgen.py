@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -82,6 +82,9 @@ class ModelConfig:
     # Size of one attention head. Defaults to hidden_size // num_heads; set it
     # for models that decouple the two (e.g. Qwen3 MoE, Gemma).
     head_dim: Optional[int] = None
+    # Dims cached per token and layer by MLA models (DeepSeek). All heads share
+    # this latent, so every TP rank keeps all of it instead of a shard.
+    mla_latent_dim: Optional[int] = None
 
     def __post_init__(self):
         explicit = self.head_dim is not None
@@ -104,6 +107,8 @@ class ModelConfig:
         return self.head_dim
 
     def bytes_per_token(self):
+        if self.mla_latent_dim is not None:
+            return self.mla_latent_dim * self.num_layers * self.dtype_size
         if self.num_kv_heads is not None:
             return (
                 2
@@ -120,6 +125,10 @@ class ModelConfig:
     def kv_cache_size(self, isl):
         """KV cache size in bytes"""
         return isl * self.bytes_per_token()
+
+    def kv_size_across_tp(self, kv_size, tp):
+        """Bytes that tp ranks hold together for a cache of kv_size bytes"""
+        return kv_size * tp if self.mla_latent_dim is not None else kv_size
 
 
 PREDEFINED_MODELS = {
@@ -156,10 +165,11 @@ PREDEFINED_MODELS = {
         hidden_size=8192, num_layers=80, num_heads=64, num_kv_heads=8, dtype_size=2
     ),
     "deepseek-r1": ModelConfig(
-        hidden_size=12288,
-        num_layers=100,
-        num_heads=96,
-        num_kv_heads=12,
+        hidden_size=7168,
+        num_layers=61,
+        num_heads=128,
+        head_dim=128,
+        mla_latent_dim=512 + 64,  # kv_lora_rank + qk_rope_head_dim
         dtype_size=2,
     ),
 }
@@ -392,7 +402,10 @@ def gen_matrix(
     Matrix layout: world_size x world_size
     Each entry [i,j] = bytes sent from rank i to rank j
     """
-    kv_size = batch.kv_cache_size(model_config)
+    # What the decode ranks receive in total, replicated MLA latents included.
+    kv_size = model_config.kv_size_across_tp(
+        batch.kv_cache_size(model_config), decode_worker_config.tp
+    )
     kv_slice_size = (
         kv_size
         / prefill_worker_config.tp
@@ -676,16 +689,17 @@ def main(
             read_sizes = ["0"] * world_size
             write_sizes = ["0"] * world_size
 
-            if all_nodes_per_pattern or storage_only:
-                kv_size = model_config.kv_cache_size(matrix.isl)
-                per_rank_size = int(
-                    kv_size
-                    / prefill_worker_config.tp
-                    / prefill_worker_config.pp
-                    / prefill_worker_config.cp
-                )
-                read_size = int(per_rank_size * hit_rate)
-                write_size = 0 if read_only else int(per_rank_size * (1 - hit_rate))
+            kv_size = model_config.kv_size_across_tp(
+                model_config.kv_cache_size(matrix.isl), prefill_worker_config.tp
+            )
+            per_rank_size = int(
+                kv_size
+                / prefill_worker_config.tp
+                / prefill_worker_config.pp
+                / prefill_worker_config.cp
+            )
+            read_size = int(per_rank_size * hit_rate)
+            write_size = 0 if read_only else int(per_rank_size * (1 - hit_rate))
 
             if all_nodes_per_pattern:
                 for rank in range(num_prefill_gpus):
@@ -714,16 +728,10 @@ def main(
                         write_sizes[rank] = format_size(write_size)
             else:
                 for rank in matrix.sender_ranks:
-                    transfer_size = int(matrix.matrix[rank].sum())
-                    if transfer_size > 0:
-                        read_size = int(transfer_size * hit_rate)
-                        write_size = (
-                            0 if read_only else int(transfer_size * (1 - hit_rate))
-                        )
-                        if read_size > 0:
-                            read_sizes[rank] = format_size(read_size)
-                        if write_size > 0:
-                            write_sizes[rank] = format_size(write_size)
+                    if read_size > 0:
+                        read_sizes[rank] = format_size(read_size)
+                    if write_size > 0:
+                        write_sizes[rank] = format_size(write_size)
 
             has_read = any(s != "0" for s in read_sizes)
             has_write = any(s != "0" for s in write_sizes)

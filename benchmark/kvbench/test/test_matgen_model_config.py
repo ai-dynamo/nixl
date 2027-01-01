@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -75,6 +75,7 @@ def test_explicit_head_dim_without_gqa():
         ("llama-405b", 2 * 128 * 8 * 126 * 2),
         ("qwen3-30B", 2 * 128 * 4 * 48 * 2),
         ("deepseek-r1-distill-llama-70b", 2 * 128 * 8 * 80 * 2),
+        ("deepseek-r1", (512 + 64) * 61 * 2),
     ],
 )
 def test_predefined_model_kv_bytes(name, bytes_per_token):
@@ -120,3 +121,30 @@ def test_batched_compute_time_squares_each_sequence_over_attention_width():
     attn = 4 * (1000**2 + 3000**2) * attn_width * L
     mlp = 16 * 4000 * H**2 * L
     assert got == attn + mlp
+
+
+@pytest.mark.parametrize("prefill_tp, decode_tp", [(1, 1), (4, 8), (8, 8)])
+def test_deepseek_r1_ranks_move_the_whole_latent(tmp_path, prefill_tp, decode_tp):
+    # The MLA latent is replicated on every TP rank: each decode rank receives
+    # all of it, and each prefill rank reads it once however many peers it has.
+    isl = 1024
+    latent = (512 + 64) * 61 * 2 * isl
+    matgen.main(
+        num_user_requests=1,
+        task_config=matgen.TaskConfig(
+            isl_mean=isl, isl_scale=0, min_isl=isl, max_isl=isl
+        ),
+        num_prefill_gpus=prefill_tp,
+        num_decode_gpus=decode_tp,
+        prefill_worker_config=matgen.WorkerConfig(tp=prefill_tp),
+        decode_worker_config=matgen.WorkerConfig(tp=decode_tp),
+        model_config=matgen.PREDEFINED_MODELS["deepseek-r1"],
+        results_dir=tmp_path,
+        prefix_hit_rate=1.0,
+    )
+    rdma, read = (tmp_path / "tps" / "tp_0.tp").read_text().split("[read]")
+    rows = [line.split() for line in rdma.splitlines()[1:] if line]
+    size = matgen.format_size(latent)
+    for column in list(zip(*rows))[prefill_tp:]:
+        assert [cell for cell in column if cell != "0"] == [size]
+    assert read.split() == [size] * prefill_tp + ["0"] * decode_tp
