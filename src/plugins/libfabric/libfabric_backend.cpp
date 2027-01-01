@@ -931,9 +931,15 @@ nixlLibfabricEngine::establishConnection(const std::string &remote_agent) const 
     if (conn->remoteAgent_ != localAgent &&
         !conn->handshake_received_.load(std::memory_order_acquire)) {
 
-        using namespace std::chrono_literals;
-        const auto deadline = std::chrono::steady_clock::now() +
-            std::chrono::seconds(NIXL_LIBFABRIC_HANDSHAKE_TIMEOUT_S);
+        std::chrono::steady_clock::time_point deadline;
+        {
+            const std::lock_guard<std::mutex> hlk(conn->handshake_mutex_);
+            if (!conn->handshake_deadline_) {
+                conn->handshake_deadline_ = std::chrono::steady_clock::now() +
+                    std::chrono::seconds(NIXL_LIBFABRIC_HANDSHAKE_TIMEOUT_S);
+            }
+            deadline = *conn->handshake_deadline_;
+        }
 
         auto handshake_done = [&] {
             return conn->handshake_received_.load(std::memory_order_acquire) ||
@@ -943,15 +949,19 @@ nixlLibfabricEngine::establishConnection(const std::string &remote_agent) const 
             std::unique_lock<std::mutex> lk(conn->handshake_mutex_);
             conn->handshake_cv_.wait_until(lk, deadline, handshake_done);
         } else {
-            while (std::chrono::steady_clock::now() < deadline) {
-                if (handshake_done()) {
-                    break;
-                }
+            while (!handshake_done()) {
                 nixl_status_t progress_status = rail_manager_.progressActiveRails(
                     nixlLibfabricRailManager::ProgressCudaDevice::SetAndRestore);
-                if (progress_status != NIXL_SUCCESS && progress_status != NIXL_IN_PROG) {
+                // The poll that reports an error can also have processed the peer's handshake.
+                if (progress_status != NIXL_SUCCESS && progress_status != NIXL_IN_PROG &&
+                    !handshake_done()) {
                     NIXL_ERROR << "Failed to progress rails when waiting for handshake.";
                     return progress_status;
+                }
+                // Checked after the progress call, so a call made after the deadline still picks up
+                // a handshake that arrived late.
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    break;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
@@ -970,10 +980,11 @@ nixlLibfabricEngine::establishConnection(const std::string &remote_agent) const 
             return NIXL_ERR_MISMATCH;
         }
         if (!conn->handshake_received_.load(std::memory_order_acquire)) {
-            NIXL_ERROR << "Handshake from peer '" << remote_agent << "' not received after "
+            NIXL_ERROR << "Handshake from peer '" << remote_agent << "' not received within the "
                        << NIXL_LIBFABRIC_HANDSHAKE_TIMEOUT_S
-                       << "s; connection cannot be established. The peer may be unreachable, "
-                          "or speak a different libfabric-plugin protocol version (we speak "
+                       << "s timeout of this connection; connection cannot be established. "
+                          "The peer may be unreachable, or speak a different libfabric-plugin "
+                          "protocol version (we speak "
                        << NIXL_LIBFABRIC_PROTO_VERSION << "); check the peer's log.";
             return NIXL_ERR_REMOTE_DISCONNECT;
         }

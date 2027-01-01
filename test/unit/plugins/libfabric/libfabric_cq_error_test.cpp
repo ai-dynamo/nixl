@@ -45,6 +45,9 @@ static const size_t kFakeRails = 4;
 static const string kAgent("CqErrorAgent");
 static const seconds kDeadline(10);
 
+// This test builds the plugin without the shorter timeout of libfabric_handshake_test.
+static_assert(NIXL_LIBFABRIC_HANDSHAKE_TIMEOUT_S == 60, "the default handshake timeout changed");
+
 extern "C" int
 __wrap_numa_max_node() {
     return 1;
