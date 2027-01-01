@@ -725,10 +725,11 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
             }
             pending_req = req;
         } else if (ret != NIXL_SUCCESS) {
-            status = ret;
-            if (pending_req != nullptr) {
-                ucp_request_free(pending_req);
-                pending_req = nullptr;
+            if (i == start_idx) {
+                status = ret;
+            } else {
+                // The flush below completes the descriptors posted before this one
+                int_handle->failPost(ret);
             }
             break;
         }
