@@ -172,6 +172,9 @@ nixlUcxEngine::nixlUcxEngine(const nixlBackendInitParams &init_params,
       sharedWorkerIndex_(1),
       sglEnabled_(supportsCapability(nixl_backend_capability_t::PREP_RAW_DESCS)),
       deviceApiEnabled_(deviceApiEnabledFromParams(init_params.customParams)),
+      separateWriteNotifEp_(
+          nixl::config::getValueOptional<bool>("NIXL_PLUGIN_UCX_SEPARATE_WRITE_NOTIF_EP")
+              .value_or(false)),
       traceSink_(init_params.traceSink) {
     NIXL_DEBUG << "UCX error handling mode " << ucx_err_mode_to_string(errHandlingMode_);
     std::vector<std::string> devs; /* Empty vector */
@@ -314,6 +317,17 @@ nixl_status_t nixlUcxEngine::loadRemoteConnInfo (const std::string &remote_agent
             return NIXL_ERR_BACKEND;
         }
         conn->eps.push_back(std::move(ep));
+    }
+
+    if (separateWriteNotifEp_) {
+        conn->writeNotifEps.reserve(workers_.size());
+        for (const auto &uw : workers_) {
+            auto ep = uw->connect(addr.data());
+            if (!ep) {
+                return NIXL_ERR_BACKEND;
+            }
+            conn->writeNotifEps.push_back(std::move(ep));
+        }
     }
 
     remoteConnMap.insert({remote_agent, conn});
@@ -662,8 +676,10 @@ nixlUcxEngine::sendXferSgl(nixl_xfer_op_t operation,
 
     const ucx_connection_ptr_t &conn = sgl->conn();
 
-    auto &ep = conn->getEp(int_handle->getWorkerId());
-    int_handle->init(conn, *ep);
+    const size_t worker_id = int_handle->getWorkerId();
+    auto &ep = conn->getEp(worker_id);
+    int_handle->init(
+        conn, *ep, operation == NIXL_WRITE ? conn->getWriteNotifEp(worker_id) : nullptr);
 
     nixlUcxReq req;
     const nixl_status_t post_ret = sgl->post(operation, *ep, req, offset, count);
@@ -699,7 +715,8 @@ nixlUcxEngine::sendXferRange(const nixl_xfer_op_t &operation,
     const ucx_connection_ptr_t &conn =
         static_cast<nixlUcxPublicMetadata *>(remote[start_idx].metadataP)->conn;
     auto &ep = conn->getEp(worker_id);
-    int_handle->init(conn, *ep);
+    int_handle->init(
+        conn, *ep, operation == NIXL_WRITE ? conn->getWriteNotifEp(worker_id) : nullptr);
 
     nixl_status_t status = NIXL_SUCCESS;
     nixlUcxReq pending_req = nullptr;

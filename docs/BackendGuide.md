@@ -232,6 +232,10 @@ NIXL creates endpoints with `err_mode` set from this option, and UCP only select
 transport advertises peer failure support. A transport that does not advertise it is therefore
 excluded from `peer` endpoints even when it is otherwise available and faster.
 
+Set `NIXL_PLUGIN_UCX_SEPARATE_WRITE_NOTIF_EP=1` to send host-issued WRITE completion
+notifications on a separate UCX endpoint after the data endpoint flush completes. This
+allocates one extra endpoint per worker and peer. The default is disabled.
+
 Setting `none` makes such lanes eligible, but removes the failure guarantees NIXL depends on.
 Under `none`, UCX does not invoke the endpoint error handler and does not guarantee error
 notification or clean completion of pending operations after a peer failure. NIXL installs an
