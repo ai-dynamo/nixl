@@ -67,6 +67,7 @@ def _load_cuda_backend() -> str:
     cuda_backends = find_cuda_backends()
     rocm = None if cuda_backends else find_rocm()
     rocm_backends = [] if cuda_backends else find_rocm_backends()
+    tried = []
     if rocm is not None:
         mod_name = "nixl_rocm{}_{}".format(*rocm.version)
         if mod_name in rocm_backends:
@@ -88,6 +89,7 @@ def _load_cuda_backend() -> str:
             # No nixl_rocm<X>_<Y> backend is installed, so none can mismatch:
             # fall through to the legacy nixl_rocm package, whose name carries
             # no ROCm version, or to the error below.
+            tried.append(mod_name)
     elif rocm_backends:
         warnings.warn(
             "could not tell which ROCm install to select the NIXL backend for: "
@@ -108,8 +110,8 @@ def _load_cuda_backend() -> str:
             if e.name != mod_name:
                 # Re-raise if the error is not about the module we're trying to import
                 raise
-            continue
-    raise ImportError("No NIXL backend found (tried nixl_cu13, nixl_rocm)")
+            tried.append(mod_name)
+    raise ImportError(f"No NIXL backend found (tried {', '.join(tried)})")
 
 
 _pkg = sys.modules[_load_cuda_backend()]
