@@ -153,14 +153,15 @@ awsS3CrtClient::getObjectAsync(std::string_view key,
     s3CrtClient_->GetObjectAsync(
         *request,
         // Log READ failures and report the result while retaining SDK request state.
-        [callback, stream_factory, request](
+        [callback, stream_factory, data_len, request](
             const Aws::S3Crt::S3CrtClient *,
             const Aws::S3Crt::Model::GetObjectRequest &,
             const Aws::S3Crt::Model::GetObjectOutcome &outcome,
             const std::shared_ptr<const Aws::Client::AsyncCallerContext> &) {
             if (!outcome.IsSuccess())
                 NIXL_ERROR << "getObjectAsync (CRT) error: " << outcome.GetError().GetMessage();
-            callback(outcome.IsSuccess());
+            callback(outcome.IsSuccess() &&
+                     nixl_s3_utils::isReadComplete(outcome.GetResult().GetBody(), data_len));
         },
         nullptr);
 }

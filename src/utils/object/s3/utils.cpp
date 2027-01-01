@@ -17,6 +17,7 @@
 
 #include "common/backend.h"
 #include "common/configuration.h"
+#include "common/nixl_log.h"
 #include "utils.h"
 
 namespace nixl_s3_utils {
@@ -58,6 +59,19 @@ getBucketName(const nixl_b_params_t *custom_params) {
     }
 
     return nixl::config::getNonEmptyString("AWS_DEFAULT_BUCKET");
+}
+
+[[nodiscard]] bool
+isReadComplete(Aws::IOStream &body, size_t expected_len) {
+    // Ask the buffer, not the stream: tellp() fails once the SDK has read the body to EOF.
+    const std::streamoff received =
+        body.rdbuf()->pubseekoff(0, std::ios_base::cur, std::ios_base::out);
+    if (received == static_cast<std::streamoff>(expected_len)) {
+        return true;
+    }
+    NIXL_ERROR << "S3 read returned " << received << " of " << expected_len
+               << " requested bytes; the range runs past the end of the object";
+    return false;
 }
 
 } // namespace nixl_s3_utils
