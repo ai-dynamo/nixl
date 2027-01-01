@@ -369,18 +369,20 @@ else
     endif
 
     # GPUNETIO device GET: the NIXL headers compile it only with DOCA 3.5+ device headers.
-    gpunetio_device_args = ['-DNIXL_ENABLE_GPUNETIO_DEVICE_API=1']
     if (have_nixl_device_api and doca_gpunetio_dep.found() and
             doca_gpunetio_dep.version().version_compare('>=3.5') and cuda.compiles(
             '''
             #include <gpu/nixl_device.cuh>
+            __global__ void probe(nixl::gpu::memViewElem dst, nixl::gpu::memViewElem src) {
+                nixl::gpu::get<nixl::gpu::level_t::THREAD,
+                               nixl::gpu::exec_mode_t::GPUNETIO_DIRECT>(dst, src, 1);
+            }
             int main() { return 0; }
             ''',
             dependencies: [ucx_dep, doca_gpunetio_dep],
-            args: ['-std=c++20', '-I' + nixl_inc] + gpunetio_device_args + ucx_device_cuda_args,
+            args: ['-std=c++20', '-I' + nixl_inc] + ucx_device_cuda_args,
             name: 'NIXL GPUNETIO Device API'))
         gpunetio_device_api_available = true
-        ucx_device_cuda_args += gpunetio_device_args
         add_project_arguments('-DNIXLBENCH_GPUNETIO_DEVICE_API', language: ['cpp', 'cuda'])
     endif
 endif
