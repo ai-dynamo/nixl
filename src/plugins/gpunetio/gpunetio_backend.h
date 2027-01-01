@@ -41,6 +41,7 @@ public:
     int lid = 0; /* IB: local ID */
     int dlid; /* IB: destination ID */
     int gid_index;
+    uint8_t port_num = 1;
     struct ibv_port_attr port_attr;
     std::vector<std::string> oobdev;
 
