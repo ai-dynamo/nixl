@@ -26,15 +26,25 @@
 
 namespace nixl::gpu::impl::proxy {
 
-// Overlay struct written into xferStatusH::storage by enqueue()
-// and read back by pollXferStatus().  Must fit within the 64-byte opaque blob.
+// What the proxy wrote into an xferStatusH. It is the first word of every layout below, so the
+// polling path is chosen from it in one place.
+enum class statusKind : uint32_t { TRANSFER, FLUSH };
+
+struct statusHeader {
+    statusKind kind;
+};
+
+// Written into xferStatusH::storage by enqueue() and read back by pollXferStatus().
 struct proxyXferStatus {
+    statusKind kind;
     nixlProxyCompletionSlot *slot; // device pointer to the channel's nixlProxyCompletionSlot
     uint64_t opIdx;
 };
 
 static_assert(sizeof(proxyXferStatus) <= xfer_status_payload_size,
               "proxyXferStatus must fit in the transfer-status payload");
+static_assert(offsetof(proxyXferStatus, kind) == offsetof(statusHeader, kind),
+              "the kind must be the first word of a transfer status");
 
 __device__ __forceinline__ uint64_t
 proxyHostViewFromHandle(nixlMemViewH mvh) {
@@ -56,17 +66,50 @@ struct proxyDeviceContext : nixlProxyDeviceContextData {
         return static_cast<size_t>(channel_id) * max_peers + peer_index;
     }
 
+    __device__ __forceinline__ bool
+    shuttingDown() const {
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_system> shut(*shutdown_word);
+        return shut.load(cuda::memory_order_relaxed) ==
+            static_cast<uint64_t>(nixl_proxy_control_state_t::SHUTDOWN);
+    }
+
+    // The channel a caller's channel id maps to: ids wrap around the channels the context has.
+    __device__ __forceinline__ uint32_t
+    channelOf(uint32_t channel_id) const {
+        assert(num_channels != 0);
+        return channel_id % num_channels;
+    }
+
+    // The op index of the newest op posted to a ring (producer_idx).
+    __device__ __forceinline__ uint64_t
+    postedOpIdx(uint32_t peer, uint32_t channel_id) const {
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_device> posted(
+            *rings[ringIndex(peer, channel_id)].work_ring->producer_idx);
+        return posted.load(cuda::memory_order_relaxed);
+    }
+
+    // The op index up to which the host has retired a ring's ops (consumer_idx).
+    __device__ __forceinline__ uint64_t
+    retiredOpIdx(uint32_t peer, uint32_t channel_id) const {
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_system> retired(
+            *rings[ringIndex(peer, channel_id)].work_ring->consumer_idx);
+        return retired.load(cuda::memory_order_relaxed);
+    }
+
+    __device__ __forceinline__ nixlProxyCompletionSlot *
+    completionSlot(uint32_t peer, uint32_t channel_id) const {
+        return rings[ringIndex(peer, channel_id)].completion_slot;
+    }
+
     __device__ inline nixl_status_t
     enqueue(nixlProxyCommand command,
             uint32_t peer,
             uint32_t channel_id,
             xferStatusH *xfer_status = nullptr) const {
-        assert(peer < max_peers && num_channels != 0);
-        channel_id %= num_channels;
+        assert(peer < max_peers);
+        channel_id = channelOf(channel_id);
 
-        cuda::atomic_ref<uint64_t, cuda::thread_scope_system> shut(*shutdown_word);
-        if (shut.load(cuda::memory_order_relaxed) ==
-            static_cast<uint64_t>(nixl_proxy_control_state_t::SHUTDOWN)) {
+        if (shuttingDown()) {
             return NIXL_ERR_BACKEND;
         }
 
@@ -87,8 +130,7 @@ struct proxyDeviceContext : nixlProxyDeviceContextData {
             cached_consumer_idx = cons.load(cuda::memory_order_acquire);
             *ring->consumer_idx_cache = cached_consumer_idx;
 
-            if (shut.load(cuda::memory_order_relaxed) ==
-                static_cast<uint64_t>(nixl_proxy_control_state_t::SHUTDOWN)) {
+            if (shuttingDown()) {
                 return NIXL_ERR_BACKEND;
             }
         }
@@ -107,7 +149,7 @@ struct proxyDeviceContext : nixlProxyDeviceContextData {
         command_op_idx.store(submission_op_idx, cuda::memory_order_release);
 
         if (xfer_status != nullptr) {
-            proxyXferStatus pxs{ring_desc.completion_slot, submission_op_idx};
+            proxyXferStatus pxs{statusKind::TRANSFER, ring_desc.completion_slot, submission_op_idx};
             memcpy(xfer_status->storage, &pxs, sizeof(proxyXferStatus));
         }
 
@@ -121,19 +163,23 @@ struct proxyDeviceContext : nixlProxyDeviceContextData {
     // - completed_idx >= op_idx   => this op completed, so it succeeded
     // - otherwise                 => this op is still pending
     __device__ inline static nixl_status_t
-    pollXferStatus(const xferStatusH &xfer_status) {
-        const proxyXferStatus *pxs = reinterpret_cast<const proxyXferStatus *>(xfer_status.storage);
-        assert(pxs->slot != nullptr);
-
-        cuda::atomic_ref<uint64_t, cuda::thread_scope_system> comp_idx(pxs->slot->completed_idx);
-        cuda::atomic_ref<uint64_t, cuda::thread_scope_system> fail_idx(pxs->slot->failed_idx);
+    pollSlot(nixlProxyCompletionSlot *slot, uint64_t op_idx) {
+        assert(slot != nullptr);
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_system> comp_idx(slot->completed_idx);
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_system> fail_idx(slot->failed_idx);
         const uint64_t completed_idx = comp_idx.load(cuda::memory_order_acquire);
         const uint64_t failed_idx = fail_idx.load(cuda::memory_order_acquire);
 
-        if (failed_idx != 0 && pxs->opIdx >= failed_idx) {
-            return pxs->slot->completion_status;
+        if (failed_idx != 0 && op_idx >= failed_idx) {
+            return slot->completion_status;
         }
-        return completed_idx >= pxs->opIdx ? NIXL_SUCCESS : NIXL_IN_PROG;
+        return completed_idx >= op_idx ? NIXL_SUCCESS : NIXL_IN_PROG;
+    }
+
+    __device__ inline static nixl_status_t
+    pollXferStatus(const xferStatusH &xfer_status) {
+        const proxyXferStatus *pxs = reinterpret_cast<const proxyXferStatus *>(xfer_status.storage);
+        return pollSlot(pxs->slot, pxs->opIdx);
     }
 };
 

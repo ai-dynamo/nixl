@@ -110,6 +110,30 @@ public:
     [[nodiscard]] virtual nixl_status_t
     memsetDeviceMem(void *ptr, int value, size_t size) noexcept = 0;
 
+    /**
+     * @brief Make data a NIC wrote into the active device's memory over GPUDirect RDMA visible to
+     *        kernels running on it.
+     *
+     * Needed on platforms where such writes are not ordered towards the GPU's owner
+     * (CU_FLUSH_GPU_DIRECT_RDMA_WRITES_TO_OWNER); a no-op everywhere else.
+     * @retval NIXL_ERR_NOT_SUPPORTED The device needs a flush it cannot do, or whether it does
+     *         could not be determined: visibility is not guaranteed.
+     */
+    [[nodiscard]] virtual nixl_status_t
+    flushGpuDirectRdmaWrites() noexcept {
+        return NIXL_SUCCESS;
+    }
+
+    /**
+     * @brief Whether flushGpuDirectRdmaWrites() can make a NIC's writes visible to kernels on the
+     *        active device. False where a flush is needed but cannot be done, or where that could
+     *        not be determined.
+     */
+    [[nodiscard]] virtual bool
+    guaranteesGpuDirectRdmaVisibility() noexcept {
+        return true;
+    }
+
     /** @brief Block until all outstanding work on the active device completes. */
     [[nodiscard]] virtual nixl_status_t
     synchronize() noexcept = 0;

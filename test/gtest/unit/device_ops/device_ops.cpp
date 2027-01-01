@@ -64,6 +64,20 @@ namespace device_ops {
         EXPECT_EQ(empty.get(), nullptr);
     }
 
+    TEST(deviceOpsHost, FlushGpuDirectRdmaWritesMatchesVisibilityGuarantee) {
+        auto *impl = getDeviceOps();
+        if (impl == nullptr) {
+            GTEST_SKIP() << "No device operations implementation is available.";
+        }
+        // A no-op where writes are already ordered, a real flush where they are not. It succeeds
+        // exactly when visibility is guaranteed, and reports it is not supported otherwise.
+        EXPECT_EQ(impl->setActiveDevice(0), NIXL_SUCCESS);
+        const nixl_status_t expected =
+            impl->guaranteesGpuDirectRdmaVisibility() ? NIXL_SUCCESS : NIXL_ERR_NOT_SUPPORTED;
+        EXPECT_EQ(impl->flushGpuDirectRdmaWrites(), expected);
+        EXPECT_EQ(impl->flushGpuDirectRdmaWrites(), expected);
+    }
+
     TEST(deviceOpsHost, ZeroSizeOperationsLeaveOutputsUnchanged) {
         auto *impl = getDeviceOps();
         if (impl == nullptr) {
