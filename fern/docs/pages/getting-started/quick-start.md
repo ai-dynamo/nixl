@@ -5,20 +5,14 @@ description: Install NIXL and learn the complete transfer workflow -- from agent
 
 ## Install
 
-Install via PyPI:
+Install via PyPI (requires CUDA 13):
 
 ```bash
-pip install nixl[cu12]
-```
-
-For CUDA 13:
-
-```bash
-pip install nixl[cu13]
+pip install nixl
 ```
 
 <Tip>
-Bare `pip install nixl` defaults to `nixl[cu12]` for backwards compatibility, so existing workflows continue to work without changes.
+The `nixl[cu13]` extra is still accepted for backwards compatibility but has no additional effect.
 </Tip>
 
 <Note>
