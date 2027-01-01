@@ -65,7 +65,7 @@ env:
   SLURM_MINCPUS: 24
   # IMEX feature as a proxy for a working NVLink fabric, which the UCX device API tests need
   SLURM_CONSTRAINT: 'IMEX'
-  SLURM_JOB_TIMEOUT: '02:00:00'
+  SLURM_JOB_TIMEOUT: '02:30:00'
   SLURM_IMMEDIATE_TIMEOUT: 414000
   SSH_CREDENTIALS_ID: 'svc-nixl-ssh_key'
   JOB_ID_FILE_ROOT: "/mnt/pvc/${JOB_BASE_NAME}"
@@ -190,9 +190,10 @@ steps:
   - name: Sync Container Image
     # Import the image onto the node before the timed test stages, so a slow
     # registry pull is not counted against (and does not time out) a test stage.
+    # An import that stalls on a node is ended by srun --time and run once more.
     containerSelector: "{name: 'slurm_helper'}"
     stage: test
-    timeout: 30
+    timeout: 55
     parallel: false
     shell: action
     module: slurmCI
@@ -205,6 +206,8 @@ steps:
       dockerImage: "${registry_host}#${ARTIFACTORY_PATH}/pr/${arch}/nixl-ci-gpu-vr-test:${BUILD_NUMBER}"
       credentialsId: "${SSH_CREDENTIALS_ID}"
       containerName: "nixl-ci-vr-${BUILD_NUMBER}"
+      extraArgs: "--time=25"
+      attempts: "2"
 
   - name: Run Python tests
     containerSelector: "{name: 'slurm_helper'}"
