@@ -283,7 +283,7 @@ public:
     void
     discardWriteBatch(nixlLibfabricWriteBatch &batch);
 
-    void
+    [[nodiscard]] nixl_status_t
     deferTransferRequest(nixlLibfabricReq::OpType op_type,
                          uint64_t imm_data,
                          uint64_t fi_flags,

@@ -97,6 +97,23 @@ if get_option('buildtype') != 'release'
 
     test('libfabric_dmabuf_test', libfabric_dmabuf_test_bin)
 
+    rail_eagain_timeout_test_link_args = [
+        '-Wl,--wrap=fi_getinfo',
+        '-Wl,--wrap=numa_max_node',
+        '-Wl,--wrap=numa_num_configured_nodes',
+        '-Wl,--wrap=fi_fabric' ]
+
+    rail_eagain_timeout_test_bin = executable('rail_eagain_timeout_test',
+               'rail_eagain_timeout_test.cpp',
+               dependencies: libfabric_unit_test_deps,
+               include_directories: [nixl_inc_dirs, utils_inc_dirs],
+               link_with: libfabric_utils_lib,
+               cpp_args: libfabric_test_cpp_args,
+               link_args: rail_eagain_timeout_test_link_args,
+               install: true)
+
+    test('rail_eagain_timeout_test', rail_eagain_timeout_test_bin)
+
     xfer_id_test_bin = executable('xfer_id_test',
                'xfer_id_test.cpp',
                dependencies: libfabric_unit_test_deps + [thread_dep],

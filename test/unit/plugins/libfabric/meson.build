@@ -47,7 +47,7 @@ test('libfabric_same_agent_test', libfabric_same_agent_test, timeout: 180)
 if get_option('buildtype') != 'release'
     # Builds the plugin sources into the test, so the --wrap mocks also replace the libfabric
     # calls the plugin makes, and runs the engine on the mocked loopback fabric.
-    foreach name : ['libfabric_cq_error_test', 'libfabric_notif_free_write_test']
+    foreach name : ['libfabric_cq_error_test', 'libfabric_notif_free_write_test', 'libfabric_partial_submit_test']
         exe = executable(name,
                 name + '.cpp',
                 libfabric_backend_src,
