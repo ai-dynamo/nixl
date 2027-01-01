@@ -127,20 +127,60 @@ public:
     }
 };
 
+// Frees GPU memory now, or hands it to free_list when there is one.
+bool
+freeGpuMemory(doca_gpu *gpu_dev, nixl::doca::verbs::gpu_free_list *free_list, void *ptr) noexcept {
+    if (free_list != nullptr) {
+        return free_list->defer(ptr);
+    }
+    return doca_gpu_mem_free(gpu_dev, ptr) == DOCA_SUCCESS;
+}
+
 } // namespace
 
 namespace nixl::doca::verbs {
+
+bool
+gpu_free_list::defer(void *ptr) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(lock_);
+        ptrs_.push_back(ptr);
+        return true;
+    }
+    catch (const std::exception &) {
+        return false;
+    }
+}
+
+bool
+gpu_free_list::release(doca_gpu *gpu_dev) noexcept {
+    std::vector<void *> ptrs;
+    {
+        std::lock_guard<std::mutex> lock(lock_);
+        ptrs.swap(ptrs_);
+    }
+    bool freed = true;
+    for (void *ptr : ptrs) {
+        if (doca_gpu_mem_free(gpu_dev, ptr) != DOCA_SUCCESS) {
+            NIXL_ERROR << "Failed to free deferred GPU memory " << ptr;
+            freed = false;
+        }
+    }
+    return freed;
+}
 
 cq::cq(doca_gpu *gpu_dev_,
        doca_dev *dev_,
        doca_verbs_context *verbs_ctx_,
        doca_verbs_pd *verbs_pd_,
-       uint16_t ncqe_)
+       uint16_t ncqe_,
+       gpu_free_list *free_list_)
     : gpu_dev(gpu_dev_),
       dev(dev_),
       verbs_ctx(verbs_ctx_),
       verbs_pd(verbs_pd_),
-      ncqe(ncqe_) {
+      ncqe(ncqe_),
+      free_list(free_list_) {
     cq_verbs = createCq();
 }
 
@@ -301,8 +341,7 @@ cq::destroyCq() noexcept {
     }
 
     if (cq_umem_gpu_ptr != nullptr) {
-        status = doca_gpu_mem_free(gpu_dev, cq_umem_gpu_ptr);
-        if (status != DOCA_SUCCESS) {
+        if (!freeGpuMemory(gpu_dev, free_list, cq_umem_gpu_ptr)) {
             NIXL_ERROR << "Failed to destroy gpu memory of cq_umem_gpu_ptr";
             return false;
         }
@@ -319,8 +358,7 @@ cq::destroyCq() noexcept {
     }
 
     if (cq_umem_dbr_gpu_ptr != nullptr) {
-        status = doca_gpu_mem_free(gpu_dev, cq_umem_dbr_gpu_ptr);
-        if (status != DOCA_SUCCESS) {
+        if (!freeGpuMemory(gpu_dev, free_list, cq_umem_dbr_gpu_ptr)) {
             NIXL_ERROR << "Failed to destroy gpu cq_umem_dbr_gpu_ptr";
             return false;
         }
@@ -335,19 +373,23 @@ qp::qp(doca_gpu *gpu_dev_,
        doca_verbs_pd *verbs_pd_,
        uint16_t sq_nwqe_,
        uint16_t rq_nwqe_,
-       doca_gpu_dev_verbs_nic_handler nic_handler_)
+       doca_gpu_dev_verbs_nic_handler nic_handler_,
+       gpu_free_list *free_list_)
     : gpu_dev(gpu_dev_),
       dev(dev_),
       verbs_ctx(verbs_ctx_),
       verbs_pd(verbs_pd_),
       sq_nwqe(sq_nwqe_),
       rq_nwqe(rq_nwqe_),
-      nic_handler(nic_handler_) {
+      nic_handler(nic_handler_),
+      free_list(free_list_) {
     doca_error_t status;
 
     try {
-        cq_rq = std::make_unique<nixl::doca::verbs::cq>(gpu_dev, dev, verbs_ctx, verbs_pd, rq_nwqe);
-        cq_sq = std::make_unique<nixl::doca::verbs::cq>(gpu_dev, dev, verbs_ctx, verbs_pd, sq_nwqe);
+        cq_rq = std::make_unique<nixl::doca::verbs::cq>(
+            gpu_dev, dev, verbs_ctx, verbs_pd, rq_nwqe, free_list);
+        cq_sq = std::make_unique<nixl::doca::verbs::cq>(
+            gpu_dev, dev, verbs_ctx, verbs_pd, sq_nwqe, free_list);
         qp_verbs = createQp();
 
         status = doca_gpu_verbs_export_qp(gpu_dev,
@@ -595,8 +637,7 @@ qp::destroyQp() noexcept {
     }
 
     if (qp_umem_gpu_ptr != nullptr) {
-        status = doca_gpu_mem_free(gpu_dev, qp_umem_gpu_ptr);
-        if (status != DOCA_SUCCESS) {
+        if (!freeGpuMemory(gpu_dev, free_list, qp_umem_gpu_ptr)) {
             NIXL_ERROR << "Failed to destroy gpu memory of qp ring buffer";
             return false;
         }
@@ -613,8 +654,7 @@ qp::destroyQp() noexcept {
     }
 
     if (qp_umem_dbr_gpu_ptr != nullptr) {
-        status = doca_gpu_mem_free(gpu_dev, qp_umem_dbr_gpu_ptr);
-        if (status != DOCA_SUCCESS) {
+        if (!freeGpuMemory(gpu_dev, free_list, qp_umem_dbr_gpu_ptr)) {
             NIXL_ERROR << "Failed to destroy gpu memory of qp dbr";
             return false;
         }

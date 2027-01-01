@@ -28,6 +28,7 @@ create_engine(const nixlBackendInitParams *init_params) {
         return new nixlDocaEngine(init_params);
     }
     catch (const std::exception &e) {
+        NIXL_ERROR << "Failed to create GPUNETIO engine: " << e.what();
         return nullptr;
     }
 }

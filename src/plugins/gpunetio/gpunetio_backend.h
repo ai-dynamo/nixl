@@ -42,6 +42,7 @@ public:
     int dlid; /* IB: destination ID */
     int gid_index;
     struct ibv_port_attr port_attr;
+    doca_mtu_size path_mtu = DOCA_MTU_SIZE_4K_BYTES; /* QP path MTU: the port's active MTU */
     std::vector<std::string> oobdev;
 
     nixl_status_t
@@ -154,6 +155,14 @@ public:
     recvRemoteAgentName(int oob_sock_client, std::string &remote_agent);
 
 private:
+    // Acquires the devices, memory and streams after the constructor opened the verbs context.
+    // Throws on failure; the destructor releases whatever was acquired.
+    void
+    acquireResources(bool explicit_oob);
+    template<typename stateType>
+    void
+    allocateMailbox(stateType *&gpu, stateType *&cpu, const char *what);
+
     // Device GET QPs per peer, next to the host transfer and notification QPs.
     uint32_t nativeQpCount_ = 0;
     // Device GET channels; null when nativeQpCount_ is 0.
@@ -169,7 +178,7 @@ private:
     std::string msg_tag_start = "DOCAS";
     std::string msg_tag_end = "DOCAE";
     std::vector<struct nixlDocaRdmaQp> rdma_qp_v;
-    int nstreams;
+    int nstreams = 0;
     uint32_t dataQpCount_ = 1;
     bool writeStripeBytes_ = false;
     size_t writeStripeMinBytes_ = 4 * 1024 * 1024;
@@ -181,7 +190,7 @@ private:
     struct sockaddr oob_netmask;
     std::thread pthr;
     cudaStream_t post_stream[DOCA_POST_STREAM_NUM]{};
-    cudaStream_t wait_stream;
+    cudaStream_t wait_stream = nullptr;
     mutable std::atomic<uint32_t> xferStream;
     mutable std::mutex postLock_;
     // postXfer and genNotif hand work to the GPU under a shared lock; holdPosts() takes it
@@ -190,8 +199,8 @@ private:
     // Ring slots with a launched post kernel; holdPosts() waits until each slot completes.
     mutable std::atomic<uint32_t> launchedSlots_{0};
 
-    struct docaSlotDesc *xferReqRingGpu;
-    struct docaSlotDesc *xferReqRingCpu;
+    struct docaSlotDesc *xferReqRingGpu = nullptr;
+    struct docaSlotDesc *xferReqRingCpu = nullptr;
     mutable std::atomic<uint32_t> xferRingPos;
     mutable std::array<std::atomic_bool, DOCA_XFER_REQ_MAX> xferReqReserved_;
     docaHostState *host_state_cpu_ = nullptr;
@@ -199,19 +208,25 @@ private:
 
     struct docaGpuState *gpu_state_gpu = nullptr;
     struct docaGpuState *gpu_state_cpu = nullptr;
-    struct docaNotif *notif_fill_gpu;
-    struct docaNotif *notif_fill_cpu;
-    struct docaNotif *notif_progress_gpu;
-    struct docaNotif *notif_progress_cpu;
+    struct docaNotif *notif_fill_gpu = nullptr;
+    struct docaNotif *notif_fill_cpu = nullptr;
+    struct docaNotif *notif_progress_gpu = nullptr;
+    struct docaNotif *notif_progress_cpu = nullptr;
 
-    struct docaNotif *notif_send_gpu;
-    struct docaNotif *notif_send_cpu;
+    struct docaNotif *notif_send_gpu = nullptr;
+    struct docaNotif *notif_send_cpu = nullptr;
 
     // Map of agent name to saved nixlDocaConnection info
     std::unordered_map<std::string, nixlDocaConnection> remoteConnMap;
     std::unordered_map<std::string, struct nixlDocaRdmaQp *> qpMap;
     std::unique_ptr<nixlDocaRdmaQp> retainedQp_;
     bool qpRollbackFailed_ = false;
+    // Closing QPs and freeing GPU memory wait for this engine's progress kernel, so neither happens
+    // before the destructor pauses it: QPs and CQs hand their GPU memory to gpuFreeList_, and
+    // failedQps_ keeps the QPs of each setup that failed. Like qpMap's QPs, the destructor closes
+    // and deletes them, or keeps them when it keeps the other device resources.
+    nixl::doca::verbs::gpu_free_list gpuFreeList_;
+    std::vector<nixlDocaRdmaQp *> failedQps_;
     std::unordered_map<std::string, int> connMap;
     std::unordered_map<std::string, struct nixlDocaNotif *> notifMap;
 
@@ -250,6 +265,14 @@ private:
 
     void
     markFailed() const;
+    // True once the progress kernel stopped for good, and nothing waiting on it ever completes:
+    // its stream reported a CUDA error, since the kernel died with its context, or it did not
+    // launch again after a pause. Marks the engine failed then. A paused kernel is not dead.
+    // Queries the stream at most once per millisecond.
+    bool
+    progressKernelDied() const;
+    mutable std::atomic<bool> progressDied_{false};
+    mutable std::atomic<std::chrono::steady_clock::rep> nextProgressQuery_{0};
     nixl_status_t
     postStripedWrite(nixlDocaBckndReq *request, const std::string &remote_agent) const;
 

@@ -53,13 +53,35 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+/**
+ * GPU memory to free later. Freeing GPU memory waits for every kernel in the process, and a
+ * GPUNETIO progress kernel runs until its engine is destroyed, so CQs and QPs hand their GPU memory
+ * here when they close. The owner frees it when no kernel runs.
+ */
+class gpu_free_list {
+public:
+    /** Takes ptr; returns false, and leaves ptr to the caller, when it cannot. */
+    bool
+    defer(void *ptr) noexcept;
+
+    /** Frees everything taken; returns false if a free failed. */
+    bool
+    release(doca_gpu *gpu_dev) noexcept;
+
+private:
+    std::mutex lock_;
+    std::vector<void *> ptrs_;
+};
+
 class cq {
 public:
+    /** With a non-null free_list, close() hands the CQ's GPU memory to it instead of freeing it. */
     cq(doca_gpu *gpu_dev,
        doca_dev *dev,
        doca_verbs_context *verbs_context,
        doca_verbs_pd *verbs_pd,
-       uint16_t ncqe);
+       uint16_t ncqe,
+       gpu_free_list *free_list);
     ~cq();
 
     bool
@@ -83,6 +105,7 @@ private:
     doca_verbs_pd *verbs_pd;
     doca_uar *external_uar = nullptr;
     uint16_t ncqe;
+    gpu_free_list *free_list;
 
     doca_verbs_cq *cq_verbs = nullptr;
     void *cq_umem_gpu_ptr = nullptr;
@@ -93,18 +116,24 @@ private:
 
 class qp {
 public:
+    /**
+     * With a non-null free_list, the QP and its CQs hand their GPU memory to it instead of freeing
+     * it, so a failed construction does not wait for running kernels.
+     */
     qp(doca_gpu *gpu_dev,
        doca_dev *dev,
        doca_verbs_context *verbs_context,
        doca_verbs_pd *verbs_pd,
        uint16_t sq_nwqe,
        uint16_t rq_nwqe,
-       doca_gpu_dev_verbs_nic_handler nic_handler);
+       doca_gpu_dev_verbs_nic_handler nic_handler,
+       gpu_free_list *free_list);
 
     ~qp();
 
     /**
      * @brief Unexport the GPU QP and release its backing resources.
+     * Unexporting frees GPU memory even with a free list, so it waits for running kernels.
      * @return true when teardown completed; false when resources must remain alive.
      */
     bool
@@ -139,6 +168,7 @@ private:
     uint16_t sq_nwqe;
     uint16_t rq_nwqe;
     doca_gpu_dev_verbs_nic_handler nic_handler;
+    gpu_free_list *free_list;
 
     doca_verbs_qp *qp_verbs = nullptr;
     void *qp_umem_gpu_ptr = nullptr;
