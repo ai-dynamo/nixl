@@ -321,13 +321,16 @@ def test_notification_is_consumed_once(
 
 
 @pytest.mark.timeout(5, func_only=True)
-def test_notification_from_loaded_remote_agent(two_agents):
+@pytest.mark.parametrize("named_backend", [False, True])
+def test_notification_from_loaded_remote_agent(two_agents, backend_name, named_backend):
     sender, receiver = two_agents
     receiver_id = sender.add_remote_agent(receiver.get_agent_metadata())
     sender_id = receiver.add_remote_agent(sender.get_agent_metadata())
     try:
         tag = b"done"
-        sender.send_notif(receiver_id, tag)
+        sender.send_notif(
+            receiver_id, tag, backend=backend_name if named_backend else None
+        )
         deadline = time.monotonic() + 4
         while tag not in receiver.update_notifs().get(sender.name, []):
             assert time.monotonic() < deadline, "notification did not arrive"

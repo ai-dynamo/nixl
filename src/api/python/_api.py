@@ -1257,7 +1257,7 @@ class nixl_agent:
             remote_agent_name: Name of the remote agent.
             notif_msg: Message to send, it will be received as bytes.
                 notif_msg should be bytes, as that is what will be returned to the target, but will work with str too.
-            backends: Optional a backend name to use to send the notifications.
+            backend: Optional backend name for sending this notification.
             trace: Optional W3C trace headers of the caller's span, as OpenTelemetry's inject() writes them into a dict.
                 "traceparent" makes the notification's span its child, and the receiver records the notification under it;
                 "baggage" is recorded with the notification's trace and carried to the receiver. Other keys are ignored.
