@@ -232,21 +232,23 @@ private:
             }
         }
         if (handle->callback_ != nullptr) {
-            handle->callback_->completed(result);
+            handle->callback_->completed(handle->checkConnection(result));
         }
     }
 
     [[nodiscard]] nixl_status_t
     notifStatus() {
         if (!notifStatus_) {
-            return NIXL_SUCCESS;
+            return checkConnection();
         }
 
         const nixl_status_t status = notifStatus_->load(std::memory_order_acquire);
-        if ((status == NIXL_SUCCESS) || (status == NIXL_IN_PROG)) {
+        if (status == NIXL_IN_PROG) {
             return status;
         }
 
+        // A flush that the error handling of a failed endpoint completes reports success,
+        // even if the requests it waited for were aborted
         return checkConnection(status);
     }
 
