@@ -156,6 +156,18 @@ public:
 private:
     // Device GET QPs per peer, next to the host transfer and notification QPs.
     uint32_t nativeQpCount_ = 0;
+    // Progress profile: "host" runs the resident progress kernel for host transfers and
+    // notifications; "device_only" serves only device-initiated transfers and never launches it.
+    enum class ProgressMode : uint8_t { host, device_only };
+    ProgressMode progressMode_ = ProgressMode::host;
+
+    bool
+    isDeviceOnly() const {
+        return progressMode_ == ProgressMode::device_only;
+    }
+
+    nixl_status_t
+    rejectHostProgress(const char *entry) const;
     // Device GET channels; null when nativeQpCount_ is 0.
     mutable std::unique_ptr<nixlGpunetioNativeState> nativeState_;
     void
@@ -181,7 +193,7 @@ private:
     struct sockaddr oob_netmask;
     std::thread pthr;
     cudaStream_t post_stream[DOCA_POST_STREAM_NUM]{};
-    cudaStream_t wait_stream;
+    cudaStream_t wait_stream = nullptr;
     mutable std::atomic<uint32_t> xferStream;
     mutable std::mutex postLock_;
     // postXfer and genNotif hand work to the GPU under a shared lock; holdPosts() takes it
@@ -190,8 +202,8 @@ private:
     // Ring slots with a launched post kernel; holdPosts() waits until each slot completes.
     mutable std::atomic<uint32_t> launchedSlots_{0};
 
-    struct docaSlotDesc *xferReqRingGpu;
-    struct docaSlotDesc *xferReqRingCpu;
+    struct docaSlotDesc *xferReqRingGpu = nullptr;
+    struct docaSlotDesc *xferReqRingCpu = nullptr;
     mutable std::atomic<uint32_t> xferRingPos;
     mutable std::array<std::atomic_bool, DOCA_XFER_REQ_MAX> xferReqReserved_;
     docaHostState *host_state_cpu_ = nullptr;
@@ -199,13 +211,13 @@ private:
 
     struct docaGpuState *gpu_state_gpu = nullptr;
     struct docaGpuState *gpu_state_cpu = nullptr;
-    struct docaNotif *notif_fill_gpu;
-    struct docaNotif *notif_fill_cpu;
-    struct docaNotif *notif_progress_gpu;
-    struct docaNotif *notif_progress_cpu;
+    struct docaNotif *notif_fill_gpu = nullptr;
+    struct docaNotif *notif_fill_cpu = nullptr;
+    struct docaNotif *notif_progress_gpu = nullptr;
+    struct docaNotif *notif_progress_cpu = nullptr;
 
-    struct docaNotif *notif_send_gpu;
-    struct docaNotif *notif_send_cpu;
+    struct docaNotif *notif_send_gpu = nullptr;
+    struct docaNotif *notif_send_cpu = nullptr;
 
     // Map of agent name to saved nixlDocaConnection info
     std::unordered_map<std::string, nixlDocaConnection> remoteConnMap;

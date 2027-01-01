@@ -57,6 +57,7 @@ DOCA GPUNetIO backend takes these input parameters:
 - write_stripe_min_bytes: minimum bytes per WRITE QP in `bytes` mode (default `4194304`); must be positive.
 - cuda_streams: how many CUDA streams the backend should create at setup time in the internal pool. Relevant only if the application wants to use the "stream pool" mode. It must be an integer in the inclusive range [1, 4]; if this parameter is not specified, default value is `DOCA_POST_STREAM_NUM` (4).
 - native_qp_count: device GET QPs per peer, one per device channel, in [0, 32]. Defaults to 1 when NIXL is built with `-Dgpunetio_device_api=enabled`, otherwise 0. See [GPU-initiated GET](#gpu-initiated-get).
+- progress_mode: `host` (default) or `device_only`. `device_only` serves GPU-initiated transfers only: the backend launches no resident progress kernel and allocates no host data/notification QPs, transfer ring, host progress state or host transfer/post CUDA streams. It requires `native_qp_count > 0` and `data_qp_count = 1`; host transfer and notification APIs (`prepXfer`, `postXfer`, `checkXfer`, `releaseReqH`, `genNotif`, `getNotifs`) return `NIXL_ERR_NOT_SUPPORTED`. Both peers must use the same `progress_mode`: with peers that exchange the versioned header, a mismatch returns `NIXL_ERR_INVALID_PARAM`; a peer predating this exchange fails the connection. When an agent also creates other remote backends, explicit `backends` lists are required for notification calls because the device-only engine rejects them.
 
 ### GPU-initiated GET
 
@@ -78,10 +79,10 @@ accepted value.
 Host transfers and device GET are not ordered with respect to each other:
 synchronize between them before one reads data the other writes. A failed device
 channel does not fail host transfers, and a failed host transfer does not fail
-device channels. The resident progress kernel that serves host transfers and
-notifications keeps running while device GET kernels run, so calls that wait for
-the whole device do not return while the backend exists: `cudaDeviceSynchronize`,
-`cudaFree` and `cudaFreeHost`, for example. Synchronize the streams that run the
+device channels. In `progress_mode=host`, the resident progress kernel keeps running
+while device GET kernels run, so calls that wait for the whole device do not return:
+`cudaDeviceSynchronize`, `cudaFree` and `cudaFreeHost`, for example. Use
+`progress_mode=device_only` for device-wide synchronization, lazy module loading or graph capture. Synchronize the streams that run the
 GET kernels and free device memory with `cudaFreeAsync` instead. With lazy module
 loading (`CUDA_MODULE_LOADING=LAZY`, the CUDA default), loading a module waits
 the same way, and CUDA loads one when a kernel or variable in it is first used:

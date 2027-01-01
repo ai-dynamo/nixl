@@ -18,7 +18,9 @@
 #include "gpunetio_backend.h"
 #include "serdes/serdes.h"
 #include <arpa/inet.h>
+#include <poll.h>
 #include <stdexcept>
+#include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 #include "common/nixl_log.h"
@@ -406,6 +408,26 @@ destroy_verbs_qp_attr:
     return status;
 }
 
+namespace {
+// Let the peer read the rejection header before close(). Bound the whole drain
+// so incoming bytes cannot keep the accept thread busy indefinitely.
+void
+drainRejectedOobSocket(int fd) {
+    using namespace std::chrono;
+    shutdown(fd, SHUT_WR);
+    const auto deadline = steady_clock::now() + milliseconds(100);
+    pollfd pfd{fd, POLLIN, 0};
+    char buf[256];
+    for (;;) {
+        const auto remaining = ceil<milliseconds>(deadline - steady_clock::now());
+        if (remaining.count() <= 0 || poll(&pfd, 1, static_cast<int>(remaining.count())) <= 0 ||
+            recv(fd, buf, sizeof(buf), MSG_DONTWAIT) <= 0) {
+            return;
+        }
+    }
+}
+} // namespace
+
 void *
 threadProgressFunc(void *arg) {
     using namespace nixlTime;
@@ -431,17 +453,21 @@ threadProgressFunc(void *arg) {
         }
 
         eng->activeOobSocket.store(oob_sock_client);
+        // If shutdown claimed the socket, it closes it after joining this thread.
+        const auto closeClient = [&] {
+            if (eng->activeOobSocket.exchange(-1) >= 0) {
+                close(oob_sock_client);
+            }
+        };
 
         if (ACCESS_ONCE(*eng->pthrStop) == 1) {
             NIXL_DEBUG << "Stopping thread " << oob_sock_client;
-            eng->activeOobSocket.store(-1);
-            close(oob_sock_client);
+            closeClient();
             return nullptr;
         }
 
         if (setOobSocketTimeouts(oob_sock_client) != 0) {
-            eng->activeOobSocket.store(-1);
-            close(oob_sock_client);
+            closeClient();
             continue;
         }
 
@@ -466,9 +492,9 @@ threadProgressFunc(void *arg) {
         }
         if (status != NIXL_SUCCESS) {
             NIXL_ERROR << "Failed to set up GPUNETIO connection for " << remote_agent;
+            drainRejectedOobSocket(oob_sock_client);
         }
-        eng->activeOobSocket.store(-1);
-        close(oob_sock_client);
+        closeClient();
 
         /* Wait for predefined number of */
         // auto start = nixlTime::getUs();
