@@ -70,12 +70,6 @@ public:
         return "TCPStore";
     }
 
-    // The store I/O and the pending-fetch retries both need a thread.
-    [[nodiscard]] bool
-    usesThread() const override {
-        return true;
-    }
-
     void
     start() override;
 

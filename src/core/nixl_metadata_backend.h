@@ -36,12 +36,11 @@
  * into the public API. Operational addressing (`ipAddr`/`port`, `metadataLabel`)
  * is carried in `nixl_opt_args_t`.
  *
- * Thread contract: a backend owns its own threading. The four operations are
- * called on the CALLER thread and return the status of the synchronous part
- * (validation, serialization); blocking transport I/O and background servicing
- * belong on a thread of the backend's own, for which nixlMetadataWorker is the
- * shared machinery. The manager does no scheduling and holds no thread, so a
- * backend blocked on its store does not stall the others.
+ * Thread contract: all backends share a dedicated I/O thread. The four operations
+ * are called on the CALLER thread and return the status of the synchronous part
+ * (validation, serialization); the actual transport I/O and response handling
+ * are performed on the shared I/O thread, so a blocking I/O operation or
+ * response handling stall can delay other metadata operations.
  */
 class nixlMetadataBackend {
 public:
@@ -68,19 +67,8 @@ public:
     invalidateLocal(const nixl_opt_args_t *extra_params) = 0;
 
     /**
-     * @brief Whether this backend runs a thread of its own. That thread shares
-     *        agent state, so this is what decides the agent's effective sync
-     *        mode. Default false (a backend that does everything synchronously).
-     */
-    [[nodiscard]] virtual bool
-    usesThread() const {
-        // TODO: Remove this function once all metadata backends use the I/O thread.
-        return false;
-    }
-
-    /**
      * @brief Begin background work. Called once by the agent after construction
-     *        completes, so a backend thread never touches half-built agent
+     *        completes, so the I/O thread never touches half-built agent
      *        state. Default no-op.
      */
     virtual void

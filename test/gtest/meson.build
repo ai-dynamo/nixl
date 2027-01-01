@@ -94,7 +94,6 @@ gtest_sources = [
     'byte_buffer.cpp',
     'metadata_exchange.cpp',
     'md_manager.cpp',
-    'metadata_worker.cpp',
     'notif_callbacks.cpp',
     'completion_monitor.cpp',
     'common.cpp',

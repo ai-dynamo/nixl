@@ -46,7 +46,7 @@ struct nixlMDConfig {
     std::uint16_t listenPort = 0;
     /** ETCD: how long a fetch waits on a watch for a key to appear. */
     std::chrono::microseconds etcdWatchTimeout{0};
-    /** How long a backend worker waits for work before polling anyway. */
+    /** How long a backend waits before retrying retriable actions. */
     std::chrono::microseconds workerDelay{0};
 };
 

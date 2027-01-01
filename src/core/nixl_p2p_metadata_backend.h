@@ -71,12 +71,6 @@ public:
     [[nodiscard]] nixl_status_t
     invalidateLocal(const nixl_opt_args_t *extra_params) override;
 
-    // TODO: Remove this once all metadata backends use the I/O thread.
-    [[nodiscard]] bool
-    usesThread() const override {
-        return true;
-    }
-
     void
     start() override;
 

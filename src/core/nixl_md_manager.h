@@ -44,8 +44,6 @@ class nixlMetadataContext;
  * chosen from the environment; a peer address selects P2P, otherwise the name
  * backend (address wins per call). The manager owns a dedicated I/O thread for
  * async I/O operations from all backends.
- * TODO: The work is still in-progress. The etcd backend still owns
- * its own worker thread for sync I/O operations.
  */
 class nixlMDManager {
 public:
@@ -66,15 +64,6 @@ public:
      */
     [[nodiscard]] static bool
     etcdConfigured();
-
-    /**
-     * @brief Whether any backend runs a thread of its own. Answered from the
-     *        backends alone, so callers do not re-derive it from the
-     *        environment; the agent uses it to decide whether its sync mode must
-     *        be upgraded.
-     */
-    [[nodiscard]] bool
-    usesThread() const noexcept;
 
     /**
      * @brief Publish the full local metadata blob through the active backend.

@@ -57,7 +57,7 @@ makeBackend([[maybe_unused]] nixlMetadataContext &ctx,
             throw std::runtime_error(
                 "NIXL_ETCD_ENDPOINTS and NIXL_TCPSTORE_ENDPOINT are mutually exclusive");
         }
-        return std::make_unique<nixlEtcdMetadataBackend>(ctx, config);
+        return std::make_unique<nixlEtcdMetadataBackend>(ctx, config, io_context);
     }
 #endif
     if (use_tcpstore) {
@@ -160,11 +160,6 @@ nixlMDManager::invalidateLocalMD(const nixl_opt_args_t *extra_params) {
 std::string_view
 nixlMDManager::backendName() const noexcept {
     return backend_ ? backend_->name() : p2pBackend_->name();
-}
-
-bool
-nixlMDManager::usesThread() const noexcept {
-    return true;
 }
 
 void
