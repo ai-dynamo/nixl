@@ -1,0 +1,23 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Advanced Micro Devices, Inc. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * Keep the bundled Abseil's own flags out of libnixl_absl.so's dynamic symbol
+ * table. Abseil defines them, FLAGS_<name> and the AbslFlag* helpers, in the
+ * global namespace, outside its inline namespace. While they are exported, a
+ * variable of the same name already in the global symbol scope, such as
+ * PyTorch's FLAGS_v, takes their place, and the flag registration crashes when
+ * the library is loaded. Flags whose type uses std::string (FLAGS_vmodule and
+ * others get an [abi:cxx11] tag) and the FLAGS_no<name> update callbacks have
+ * C++-mangled names, hence FLAGS_* in both blocks.
+ */
+{
+  local:
+    FLAGS_*;
+    extern "C++" {
+      AbslFlag*;
+      FLAGS_*;
+    };
+};
