@@ -60,12 +60,16 @@ fault, so the pairing is asserted rather than defaulted.
 
 Each evaluator has independent counters. Only matching methods and operations
 advance them, and all matching rules advance even when another rule fires on the
-same call. An occurrence therefore counts the calls the caller made, not the calls
-the genuine backend ran: with two rules over the same calls, the earlier rule's
-injection still advances the later rule, which can reach its occurrence before the
-backend has run that many. Concurrent calls are safe: exactly one caller takes a rule to its
+same call. The proxy normally evaluates rules before calling the backend, so
+an injected call still advances later rules even when it skips the backend.
+Concurrent calls are safe. Exactly one caller takes a rule to its
 configured occurrence and receives it. Returned rule pointers remain valid until
 the evaluator is destroyed.
+
+For `checkXfer`, the proxy evaluates rules only when the genuine check returns
+`NIXL_SUCCESS`. For example, occurrence 2 selects the second successful check,
+regardless of how many polls returned `NIXL_IN_PROG` or an error. A transfer
+that completes in `postXfer` without a check does not count.
 
 Rules whose selectors overlap advance together, so every counter agrees on the
 order of concurrent calls. Independent selectors retain atomic one-shot counters.
@@ -149,7 +153,7 @@ keys at the document, section, or rule level.
 The two non-error statuses are rejected for methods whose success contract writes
 an output argument: `registerMem`, `prepXfer`, `postXfer`, `prepMemView`,
 `getPublicData`, `getConnInfo`, `loadRemoteMD`, `loadLocalMD`, `queryMem`, and
-`estimateXferCost`. Injection suppresses the genuine call and never writes an
+`estimateXferCost`. Injection on these methods suppresses the genuine call and never writes an
 output argument, so `NIXL_SUCCESS` there would hand core a handle, pointer, or
 value no backend produced. On `registerMem` that is a null or stale
 `nixlBackendMD*` that the genuine backend later dereferences or frees twice.
