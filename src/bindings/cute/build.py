@@ -16,6 +16,12 @@ def clean_ir(text):
     ids = re.findall(r"^(!\d+)\s*=.*nvvm-reflect-ftz.*$", text, re.MULTILINE)
     lines = []
     for line in text.splitlines():
+        if line.startswith("attributes #"):
+            # Older readers do not recognize this LLVM 22 optimization hint.
+            parts = re.split(r'("(?:\\.|[^"\\])*")', line)
+            for i in range(0, len(parts), 2):
+                parts[i] = re.sub(r"(?<=\s)nocreateundeforpoison(?=\s|})", "", parts[i])
+            line = "".join(parts)
         # LLVM 22 dropped the size operand. libNVVM expects the older signature.
         # Lifetime markers are optional after the shim has been optimized.
         if re.search(r"@llvm\.lifetime\.(start|end)\.p\d+\(ptr\b", line):
@@ -43,9 +49,17 @@ def main():
     parser.add_argument("--arch", required=True, help="e.g. sm_90 or sm_100")
     parser.add_argument("--cuda", type=Path, default=Path("/usr/local/cuda"))
     parser.add_argument("--llvm", type=Path, default=Path("/usr/lib/llvm-22/bin"))
+    parser.add_argument(
+        "--llvm-as", type=Path, default=Path("/usr/lib/llvm-21/bin/llvm-as")
+    )
     parser.add_argument("--output", type=Path)
     parser.add_argument("--depfile", type=Path)
     args = parser.parse_args()
+    version = subprocess.run(
+        [str(args.llvm_as), "--version"], check=True, text=True, capture_output=True
+    ).stdout
+    if not re.search(r"\bLLVM version 21\.", version):
+        parser.error(f"--llvm-as requires LLVM 21; got: {version.strip()}")
     here = Path(__file__).resolve().parent
     root = here.parents[2]
     output = args.output or here / f"libnixl_device_{args.arch}.bc"
@@ -105,7 +119,7 @@ def main():
             optimized,
         )
         cleaned.write_text(clean_ir(optimized.read_text()))
-        run("llvm-as", cleaned, "-o", output)
+        subprocess.run([str(args.llvm_as), str(cleaned), "-o", str(output)], check=True)
     logging.info("Built %s; rebuild after changing NIXL/UCX/GPU.", output)
 
 
