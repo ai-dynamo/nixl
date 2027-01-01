@@ -1,0 +1,72 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+grid-columns: 5
+horizontal-gap: 24
+
+classes: {
+  column: {
+    grid-columns: 1
+    horizontal-gap: 8
+    vertical-gap: 12
+    style.font-size: 18
+    style.stroke-width: 0
+    style.fill: transparent
+  }
+  cell: {
+    height: 50
+  }
+  empty: {
+    height: 50
+    style.opacity: 0
+  }
+}
+
+framework: RL framework {
+  class: column
+  prime: Prime-RL {class: cell}
+  prime2: Prime-RL {class: cell}
+  sky: SkyRL {class: cell}
+  miles: Miles {class: cell}
+  verl: verl {class: cell}
+  titan: TitanRL {class: cell}
+}
+backend: Framework backend {
+  class: column
+  mx: modelexpress {class: cell}
+  native: nixl {class: cell}
+  rdt: sharded_rdt {class: cell}
+  p2p: "P2P\n--p2p-transport nixl" {class: cell}
+  sharded: sharded_nixl {class: cell}
+  blank: "" {class: empty}
+}
+library: Library {
+  class: column
+  mx: ModelExpress RL {class: cell}
+  blank1: "" {class: empty}
+  rdt: vLLM sharded_rdt {class: cell}
+  blank2: "" {class: empty}
+  blank3: "" {class: empty}
+  store: TorchStore {class: cell}
+}
+mode: Mode {
+  class: column
+  *.shape: text
+  mx: Async Pull {class: cell}
+  native: Pull {class: cell}
+  rdt: Pull {class: cell}
+  miles: Push {class: cell}
+  verl: Collective {class: cell}
+  titan: "Pull\nAsync Pull with Storage" {class: cell}
+}
+transport: Transport {
+  class: column
+  nixl: NIXL {height: 360}
+}
+
+framework.prime -> backend.mx -> library.mx -> mode.mx -> transport.nixl
+framework.prime2 -> backend.native -> mode.native -> transport.nixl
+framework.sky -> backend.rdt -> library.rdt -> mode.rdt -> transport.nixl
+framework.miles -> backend.p2p -> mode.miles -> transport.nixl
+framework.verl -> backend.sharded -> mode.verl -> transport.nixl
+framework.titan -> library.store -> mode.titan -> transport.nixl
