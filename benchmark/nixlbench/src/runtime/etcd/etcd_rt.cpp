@@ -24,6 +24,7 @@
 #include <etcd/SyncClient.hpp>
 #include <etcd/KeepAlive.hpp>
 #include <etcd/Response.hpp>
+#include <etcd/Watcher.hpp>
 #include "etcd_rt.h"
 
 #define ETCD_EP_DEFAULT "http://localhost:2379"
@@ -73,6 +74,28 @@ xferBenchEtcdRT::setup() {
     catch (const std::exception &e) {
         std::cerr << "Failed to connect to ETCD: " << e.what() << std::endl;
         return -1;
+    }
+
+    // Watch the whole benchmark namespace: any put or delete from any rank (our own
+    // operations included) bumps watch_seq_ and wakes the polling waits. The watch only
+    // accelerates wakeups -- every wait still re-checks state through the client, so a
+    // failed or dead watch falls back to the original timed polling.
+    try {
+        watcher_ = std::make_unique<etcd::Watcher>(
+            *client,
+            namespace_prefix,
+            [this](etcd::Response const &) {
+                {
+                    std::lock_guard<std::mutex> lock(watch_mutex_);
+                    watch_seq_++;
+                }
+                watch_cv_.notify_all();
+            },
+            /*recursive=*/true);
+    }
+    catch (const std::exception &e) {
+        std::cerr << "ETCD watch setup failed, using timed polling only: " << e.what() << std::endl;
+        watcher_.reset();
     }
 
     // Registration process - get a unique rank
@@ -138,6 +161,11 @@ xferBenchEtcdRT::setup() {
 }
 
 xferBenchEtcdRT::~xferBenchEtcdRT() {
+    // Stop the watcher first: it borrows *client and runs a callback thread.
+    if (watcher_) {
+        watcher_->Cancel();
+        watcher_.reset();
+    }
     // Stop lease keepalive before cleanup so the rank key is removed by rmdir
     // rather than expiring after the TTL
     if (keepalive) {
@@ -152,6 +180,11 @@ xferBenchEtcdRT::~xferBenchEtcdRT() {
 
 void
 xferBenchEtcdRT::cleanupForExit() {
+    // Stop the watcher before any etcd teardown.
+    if (watcher_) {
+        watcher_->Cancel();
+        watcher_.reset();
+    }
     // Cancel keepalive first so the gRPC stream closes before we touch etcd.
     if (keepalive) {
         keepalive->Cancel();
@@ -200,11 +233,24 @@ xferBenchEtcdRT::areAllPeersAlive() {
 
 bool
 xferBenchEtcdRT::waitMsgPoll(std::chrono::steady_clock::time_point deadline) const {
+    return waitWakeup(deadline, msg_poll);
+}
+
+bool
+xferBenchEtcdRT::waitWakeup(std::chrono::steady_clock::time_point deadline,
+                            std::chrono::milliseconds interval) const {
     const auto now = std::chrono::steady_clock::now();
     if (error() || now >= deadline) {
         return false;
     }
-    std::this_thread::sleep_until(std::min(now + msg_poll, deadline));
+    const auto cap =
+        std::min(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now), interval);
+    std::unique_lock lock(watch_mutex_);
+    // wait_epoch_ holds the epoch from the previous wait's return, i.e. before the caller's
+    // latest state check, so a change that landed while the caller was checking its keys
+    // still wakes this wait immediately instead of costing a full interval.
+    watch_cv_.wait_for(lock, cap, [&] { return watch_seq_ != wait_epoch_; });
+    wait_epoch_ = watch_seq_;
     return true;
 }
 
@@ -523,11 +569,9 @@ xferBenchEtcdRT::barrier(const std::string &barrier_id, const bool finishing) {
                 return 0;
             }
 
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) {
+            if (!waitWakeup(deadline, barrier_poll)) {
                 break;
             }
-            std::this_thread::sleep_until(std::min(now + barrier_poll, deadline));
         }
 
         throw std::runtime_error("wait");

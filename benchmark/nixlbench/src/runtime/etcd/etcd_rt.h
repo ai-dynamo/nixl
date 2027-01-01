@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <string>
 #include <memory>
 #include <mutex>
@@ -33,6 +34,7 @@
 namespace etcd {
 class SyncClient;
 class KeepAlive;
+class Watcher;
 } // namespace etcd
 
 enum xferBenchEtcdMsgType { XFER_BENCH_ETCD_MSG_TYPE_INT = 1, XFER_BENCH_ETCD_MSG_TYPE_CHAR = 2 };
@@ -53,6 +55,19 @@ private:
     // checks whether all peer rank keys are still present in etcd.
     std::unique_ptr<etcd::KeepAlive> keepalive;
 
+    // Prefix watch over namespace_prefix: any put or delete from any rank (our own operations
+    // included) bumps watch_seq_ under watch_mutex_, which wakes the polling waits (see
+    // waitWakeup()) within milliseconds instead of a full poll interval. The poll intervals
+    // remain as fallback timeouts and the deadline budgets are unchanged; a failed or dead
+    // watch degrades to plain timed polling.
+    std::unique_ptr<etcd::Watcher> watcher_;
+    mutable std::mutex watch_mutex_;
+    mutable std::condition_variable watch_cv_;
+    mutable uint64_t watch_seq_ = 0;
+    // Epoch as of the previous wait's return, i.e. before the caller's most recent state
+    // check, so a change that lands while the caller is checking its keys is still observed.
+    mutable uint64_t wait_epoch_ = 0;
+
     int my_rank; // Rank information
     const int global_size;
     uint64_t barrier_gen;
@@ -71,6 +86,12 @@ private:
     // Sleeps one message poll interval; false once the runtime failed or the deadline passed
     bool
     waitMsgPoll(std::chrono::steady_clock::time_point deadline) const;
+
+    // Wakes on any namespace change (etcd watch) or after one poll interval, whichever comes
+    // first; false once the runtime failed or the deadline passed.
+    bool
+    waitWakeup(std::chrono::steady_clock::time_point deadline,
+               std::chrono::milliseconds interval) const;
 
     std::string
     makeTypedKey(const std::string &operation,
