@@ -61,10 +61,10 @@ The job builds wheels for multiple combinations:
 runs_on_dockers:
   - { name: "manylinux", url: "quay.io/podman/stable:v5.7.1", privileged: true }
   - { file: 'contrib/Dockerfile.manylinux', name: "nixl-wheel-base-manylinux_2_28",
-      tag: "${CI_IMAGE_TAG}", build_args: '... --target wheel_base' }
+      tag: "${CI_WHEEL_BASE_TAG}", build_args: '... --target wheel_base' }
 ```
 
-The CI runner uses podman-in-container. `build-container.sh` is called inside this container and executes `docker build` (symlinked to podman). The `nixl-wheel-base-manylinux_2_28` entry is never used as a runner — CI-demo builds and pushes it to Artifactory whenever `CI_IMAGE_TAG` changes, so that each PR build can pull the pre-built `wheel_base` layer instead of compiling all dependencies from scratch.
+The CI runner uses podman-in-container. `build-container.sh` is called inside this container and executes `docker build` (symlinked to podman). The `nixl-wheel-base-manylinux_2_28` entry is never used as a runner — CI-demo builds and pushes it to Artifactory whenever `CI_WHEEL_BASE_TAG` changes, so that each PR build can pull the pre-built `wheel_base` layer instead of compiling all dependencies from scratch.
 
 ## 2. Docker Build Environment (`contrib/Dockerfile.manylinux`)
 
@@ -72,7 +72,7 @@ The CI runner uses podman-in-container. `build-container.sh` is called inside th
 
 The Dockerfile has two stages:
 
-- **`wheel_base`** — builds all slow dependencies (hwloc, OpenSSL, Abseil, gRPC, etcd, curl, AWS SDK, libxml2, Azure SDK, Rust, DOCA, gdrcopy, libfabric, Python/uv, UCX, and WebRTC on x86_64). Built and pushed to Artifactory by CI-demo when `CI_IMAGE_TAG` changes. This stage is never rebuilt per-PR.
+- **`wheel_base`** — builds all slow dependencies (hwloc, OpenSSL, Abseil, gRPC, etcd, curl, AWS SDK, libxml2, Azure SDK, Rust, DOCA, gdrcopy, libfabric, Python/uv, UCX, and WebRTC on x86_64). Built and pushed to Artifactory by CI-demo when `CI_WHEEL_BASE_TAG` changes. This stage is never rebuilt per-PR.
 - **`wheel`** — `FROM $wheel_base AS wheel` — builds NIXL itself and runs `build-wheel.sh`. The `wheel_base` ARG is overridden to the Artifactory URL so this stage pulls the pre-built image as its base; only ~16 steps run per PR.
 
 WebRTC, needed for GPUDirect-TCPXO hardware support, needs Ubuntu 22.04, so it is compiled in a separate stage and copied into `wheel_base`. It is opt-in: CI passes `--build-arg WEBRTC_IMAGE=webrtc_${arch}`, and the default (`scratch`) skips it.
@@ -109,7 +109,7 @@ In the PR CI pipeline, `build-container.sh` is called with `--wheel-base-image` 
   --arch ${arch} \
   --torch-versions ${torch_version} \
   --dockerfile contrib/Dockerfile.manylinux \
-  --wheel-base-image "${registry_host}${registry_path}/${arch}/${WHEEL_BASE_IMAGE_NAME}:${CI_IMAGE_TAG}"
+  --wheel-base-image "${registry_host}${registry_path}/${arch}/${WHEEL_BASE_IMAGE_NAME}:${CI_WHEEL_BASE_TAG}"
 ```
 
 `--wheel-base-image` causes the script to pass `--build-arg wheel_base=<url> --target wheel`, so only the `wheel` stage runs and the pre-built deps are pulled from Artifactory rather than recompiled.
@@ -290,7 +290,7 @@ Builds only the `wheel` stage of `Dockerfile.manylinux` by pulling the pre-built
 
 - Calls `contrib/build-container.sh` with `--wheel-base-image <artifactory-url>` and `--torch-versions <torch-versions>`
 - The script invokes `docker build --target wheel --build-arg wheel_base=<url>` (podman), which:
-  - Pulls the pre-built `nixl-wheel-base-manylinux_2_28:${CI_IMAGE_TAG}` image (all deps already compiled)
+  - Pulls the pre-built `nixl-wheel-base-manylinux_2_28:${CI_WHEEL_BASE_TAG}` image (all deps already compiled)
   - Builds NIXL from source with meson/ninja
   - Runs `build-wheel.sh` to produce the Python wheel with auditwheel repair
 - Only ~16 Docker steps run per PR build (instead of the full ~53-step build)
@@ -449,7 +449,7 @@ uv pip install --force-reinstall dist/nixl-*.whl
 
 ### Updating Dependencies
 - Modify `contrib/Dockerfile.manylinux` for system package updates
-- **Bump `CI_IMAGE_TAG`** in all six matrix YAMLs (including `.ci/jenkins/lib/build-wheel-matrix.yaml`) — `Dockerfile.manylinux` is in the `CI_FILES` list, so the `cidemo-init.sh` check will fail the PR otherwise
+- The `wheel_base` tag (`CI_WHEEL_BASE_TAG`) needs no manual bump: `cidemo-init.sh` derives it from the last commit that touched `Dockerfile.manylinux` or its other inputs
 - Update Python versions in matrix configuration
 - Test new dependencies in isolated environment
 
@@ -462,7 +462,7 @@ uv pip install --force-reinstall dist/nixl-*.whl
 ### Performance Optimization
 - Adjust `NPROC` build argument for parallel compilation
 - Monitor resource usage and adjust Kubernetes limits
-- Dependencies are cached in the `wheel_base` image; rebuilding it only requires bumping `CI_IMAGE_TAG`
+- Dependencies are cached in the `wheel_base` image; it is rebuilt when `Dockerfile.manylinux` or its other inputs change
 
 ## 10. Build Configuration Tools
 

@@ -1,28 +1,26 @@
 #!/bin/bash -eE
 set -o pipefail
 
-# CI source files whose last-touching commit determines CI_IMAGE_TAG.
-# When any of these files change in a commit, the derived tag changes
-# and the matrix jobs rebuild their base Docker images automatically.
-CI_FILES=(
-    ".ci/dockerfiles/Dockerfile.base"
-    ".ci/dockerfiles/Dockerfile.gpu-test"
-    ".ci/dockerfiles/Dockerfile.build_helper"
-    ".ci/dockerfiles/Dockerfile.slurm_helper"
-    ".gitlab/build.sh"
-    ".ci/scripts/common.sh"
-    "contrib/Dockerfile"
-    "contrib/Dockerfile.manylinux"
-    "contrib/build-webrtc.sh"
-    "contrib/webrtc.patch"
-    "contrib/doca.env"
-    "benchmark/nixlbench/contrib/Dockerfile"
+# One tag per Dockerfile: the variable that holds it in the matrix YAMLs, then the
+# files the image is built from. The tag is the last commit that touched any of
+# them, so changing one Dockerfile rebuilds only its own images.
+RXDM="contrib/gcp-rxdm-dxs"
+IMAGE_TAGS=(
+    "CI_BASE_TAG .ci/dockerfiles/Dockerfile.base .gitlab/build.sh .ci/scripts/common.sh contrib/doca.env"
+    "CI_BUILD_HELPER_TAG .ci/dockerfiles/Dockerfile.build_helper"
+    "CI_SLURM_HELPER_TAG .ci/dockerfiles/Dockerfile.slurm_helper"
+    "CI_VLLM_BASE_TAG .ci/dockerfiles/Dockerfile.vllm-base"
+    "CI_SGLANG_BASE_TAG .ci/dockerfiles/Dockerfile.sglang-base"
+    "CI_WHEEL_BASE_TAG contrib/Dockerfile.manylinux contrib/doca.env contrib/build-webrtc.sh contrib/webrtc.patch"
+    "CI_NIXL_BASE_TAG contrib/Dockerfile contrib/doca.env $RXDM"
+    "CI_NIXLBENCH_BASE_TAG benchmark/nixlbench/contrib/Dockerfile contrib/doca.env $RXDM"
 )
 
 # Matrix YAML files that contain the CI_MANAGED placeholder.
 # These are patched in the Jenkins workspace before the matrix library
 # reads them — no commit or push is made.
 YAML_FILES=(
+    ".ci/jenkins/lib/prebuild-matrix.yaml"
     ".ci/jenkins/lib/build-matrix.yaml"
     ".ci/jenkins/lib/test-matrix.yaml"
     ".ci/jenkins/lib/test-cmx-matrix.yaml"
@@ -35,30 +33,32 @@ YAML_FILES=(
     ".ci/jenkins/lib/build-container-pr-matrix.yaml"
 )
 
-# Derive the tag from the most recent commit that touched any CI file.
-NEW_TAG=$(git log -1 --format=%h -- "${CI_FILES[@]}")
-
-# Fallback: if no commit has ever touched those files (should not happen
-# in practice), use a sha256sum of their content truncated to 12 chars.
-if [ -z "$NEW_TAG" ]; then
-    echo "Warning: git log returned empty for CI files. Falling back to content hash."
-    NEW_TAG=$(cat "${CI_FILES[@]}" | sha256sum | cut -c1-12)
-fi
-
-echo "CI_IMAGE_TAG derived as: ${NEW_TAG}"
-
 for yaml in "${YAML_FILES[@]}"; do
-    grep -q 'CI_IMAGE_TAG: "CI_MANAGED"' "$yaml" || { echo "ERROR: CI_MANAGED placeholder missing in $yaml" >&2; exit 1; }
-    sed -i "s/CI_IMAGE_TAG: \"CI_MANAGED\"/CI_IMAGE_TAG: \"${NEW_TAG}\"/" "$yaml"
-    echo "Patched: $yaml"
+    grep -q ': "CI_MANAGED"' "$yaml" || { echo "ERROR: CI_MANAGED placeholder missing in $yaml" >&2; exit 1; }
 done
+
+for entry in "${IMAGE_TAGS[@]}"; do
+    read -ra files <<< "$entry"
+    var="${files[0]}"
+    files=("${files[@]:1}")
+    ls -d "${files[@]}" > /dev/null  # a renamed file must fail here, git log would skip it
+    tag=$(git log -1 --format=%h -- "${files[@]}")
+    [ -n "$tag" ] || { echo "ERROR: no commit found for $var" >&2; exit 1; }
+    sed -i "s/ $var: \"CI_MANAGED\"/ $var: \"$tag\"/" "${YAML_FILES[@]}"
+    echo "$var=$tag"
+done
+
+if grep -n ': "CI_MANAGED"' "${YAML_FILES[@]}"; then
+    echo "ERROR: the variables above are not listed in IMAGE_TAGS" >&2
+    exit 1
+fi
 
 # --- nixl-build-wheel -------------------------------------------
 # The nightly builds its wheel_base images through runs_on_dockers so the deps
 # compile once per arch instead of once per matrix cell. Those
 # images are built before any step runs, so their tag cannot be set by a step -
 # and it has to be unique per run, both because the nightly rebuilds them every
-# time and so they cannot collide with the CI_IMAGE_TAG-keyed image that per-PR
+# time and so they cannot collide with the CI_WHEEL_BASE_TAG-keyed image that per-PR
 # builds cache on.
 NIGHTLY_YAML=".ci/jenkins/lib/build-wheel-publish-matrix.yaml"
 if grep -q 'NIGHTLY_MANAGED_WHEEL_BASE_TAG' "$NIGHTLY_YAML" 2>/dev/null; then

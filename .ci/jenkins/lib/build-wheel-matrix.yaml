@@ -19,7 +19,7 @@
 # =============================================================================
 # vLLM/SGLang NIXL disaggregation sanity (x86_64 only)
 # =============================================================================
-# The x86_64 branch (build-wheel-sanity-helper) builds the wheels once (reusing the cached
+# The x86_64 branch (build_helper) builds the wheels once (reusing the cached
 # wheel_base), then splits per framework: layer them onto the pinned framework base image
 # (built by the ci-demo runs_on_dockers mechanic from .ci/dockerfiles/Dockerfile.{vllm,sglang}-base)
 # then request both SLURM allocations and run a 1-prefill/1-decode NIXL
@@ -117,7 +117,7 @@ pipeline_on_image_build:
 # wheel_base is a cached deps image (no step selects it — built per-arch by ci-demo when
 # Dockerfile.manylinux changes and reused via --wheel-base-image). The vLLM/SGLang base
 # images (category 'tool') are built + pushed by ci-demo, no steps run in them, and only
-# rebuilt when their Dockerfile changes or CI_IMAGE_TAG is bumped.
+# rebuilt when their Dockerfile changes.
 runs_on_dockers:
   - { name: "manylinux", url: "quay.io/podman/stable:v5.7.1", privileged: true, arch: 'aarch64' }
   # wheel_base: built and pushed by CI-demo when Dockerfile.manylinux changes.
@@ -126,20 +126,20 @@ runs_on_dockers:
   - {
       file: 'contrib/Dockerfile.manylinux',
       name: "${WHEEL_BASE_IMAGE_NAME}",
-      tag: "${CI_IMAGE_TAG}",
+      tag: "${CI_WHEEL_BASE_TAG}",
       build_args: '--build-arg ARCH=${arch} --build-arg NPROC=${NPROC} --build-arg GRPC_NPROC=${GRPC_NPROC} --build-arg WEBRTC_IMAGE=webrtc_${arch} --build-arg APT_MIRROR=${APT_MIRROR} --target wheel_base --secret id=ghconfig,src=/tmp/ghconfig',
       credentialsId: 'svc-nixl-github-read-only-token'
     }
   - {
      file: '.ci/dockerfiles/Dockerfile.build_helper',
-     name: 'build-wheel-sanity-helper',
-     tag: "${CI_IMAGE_TAG}",
+     name: 'build_helper',
+     tag: "${CI_BUILD_HELPER_TAG}",
      arch: 'x86_64'
     }
   - {
      file: '.ci/dockerfiles/Dockerfile.slurm_helper',
      name: 'slurm_helper',
-     tag: "${CI_IMAGE_TAG}",
+     tag: "${CI_SLURM_HELPER_TAG}",
      arch: 'x86_64',
      limits: "{memory: 2Gi, cpu: 1000m}",
      requests: "{memory: 2Gi, cpu: 1000m}"
@@ -147,7 +147,7 @@ runs_on_dockers:
   - {
      file: '.ci/dockerfiles/Dockerfile.vllm-base',
      name: 'vllm-nixl-base',
-     tag: "${CI_IMAGE_TAG}",
+     tag: "${CI_VLLM_BASE_TAG}",
      arch: 'x86_64',
      category: 'tool',
      build_args: '--build-arg MODEL_ID=${SANITY_MODEL_ID}'
@@ -155,7 +155,7 @@ runs_on_dockers:
   - {
      file: '.ci/dockerfiles/Dockerfile.sglang-base',
      name: 'sglang-nixl-base',
-     tag: "${CI_IMAGE_TAG}",
+     tag: "${CI_SGLANG_BASE_TAG}",
      arch: 'x86_64',
      category: 'tool',
      build_args: '--build-arg MODEL_ID=${SANITY_MODEL_ID}'
@@ -195,7 +195,11 @@ env:
   # REACHABILITY: the blossom runner must be able to pull nvcr.io and quay.io.
   # Auto-derived and patched by cidemo-init.sh at CI time from the CI source files;
   # the "CI_MANAGED" placeholder must not be hand-edited.
-  CI_IMAGE_TAG: "CI_MANAGED"
+  CI_BUILD_HELPER_TAG: "CI_MANAGED"
+  CI_SLURM_HELPER_TAG: "CI_MANAGED"
+  CI_VLLM_BASE_TAG: "CI_MANAGED"
+  CI_SGLANG_BASE_TAG: "CI_MANAGED"
+  CI_WHEEL_BASE_TAG: "CI_MANAGED"
   WHL_BASE: "manylinux_2_28"
   TORCH_VERSIONS: "2.14"
   WHEEL_BASE_IMAGE_NAME: "nixl-wheel-base-cu13-manylinux_2_28"
@@ -252,13 +256,13 @@ pipeline_start:
       parameters: [
         string(name: 'sha1',            value: env.UCX_SPCX_PLUGIN_REF),
         string(name: 'WHEEL_BASE_NAME', value: env.WHEEL_BASE_IMAGE_NAME),
-        string(name: 'WHEEL_BASE_TAG',  value: env.CI_IMAGE_TAG),
+        string(name: 'WHEEL_BASE_TAG',  value: env.CI_WHEEL_BASE_TAG),
         string(name: 'STAGING_DIR',     value: staging),
       ],
       propagate: false, wait: true
     echo "UCX spcx plugin compile: ${res.result} (${res.absoluteUrl})"
     if (res.result != 'SUCCESS') {
-      error("UCX spcx plugin failed to compile against wheel_base ${env.CI_IMAGE_TAG} - see ${res.absoluteUrl}")
+      error("UCX spcx plugin failed to compile against wheel_base ${env.CI_WHEEL_BASE_TAG} - see ${res.absoluteUrl}")
     }
     env.SPCX_STAGING_DIR = staging
 
@@ -289,7 +293,7 @@ steps:
   # to the pod's host network.
   - name: Prepare
     stage: build
-    containerSelector: "{name: 'build-wheel-sanity-helper'}"
+    containerSelector: "{name: 'build_helper'}"
     credentialsId: 'svc-nixl-il-artifactory-token'
     parallel: false
     run: |
@@ -315,7 +319,7 @@ steps:
   # only the wheel stage compiles.
   - name: Build Wheel
     stage: build
-    containerSelector: "{name: 'manylinux|build-wheel-sanity-helper'}"
+    containerSelector: "{name: 'manylinux|build_helper'}"
     credentialsId: 'svc-nixl-github-read-only-token'
     parallel: false
     run: |
@@ -332,7 +336,7 @@ steps:
         --arch ${arch} \
         --torch-versions "${TORCH_VERSIONS}" \
         --dockerfile contrib/Dockerfile.manylinux \
-        --wheel-base-image "${registry_host}${registry_path}/${arch}/${WHEEL_BASE_IMAGE_NAME}:${CI_IMAGE_TAG}" \
+        --wheel-base-image "${registry_host}${registry_path}/${arch}/${WHEEL_BASE_IMAGE_NAME}:${CI_WHEEL_BASE_TAG}" \
         --ucx-spcx-plugin-install "${SPCX_STAGING_DIR}/${arch}" \
         --enable-gpudirect-tcpxo-hw
 
@@ -346,7 +350,7 @@ steps:
   #   test:  [vLLM alloc | SGLang alloc] -> [syncs] -> [runs]     (slurm_helper)
   - name: Extract wheels
     stage: build
-    containerSelector: "{name: 'build-wheel-sanity-helper'}"
+    containerSelector: "{name: 'build_helper'}"
     parallel: false
     run: |
       set -eux
@@ -365,14 +369,14 @@ steps:
 
   - name: Build vLLM sanity image
     stage: build
-    containerSelector: "{name: 'build-wheel-sanity-helper'}"
+    containerSelector: "{name: 'build_helper'}"
     credentialsId: 'svc-nixl-il-artifactory-token'
     parallel: true
     run: .ci/scripts/build-sanity-image.sh vllm "$(pwd)/pr-wheels-${arch}"
 
   - name: Build SGLang sanity image
     stage: build
-    containerSelector: "{name: 'build-wheel-sanity-helper'}"
+    containerSelector: "{name: 'build_helper'}"
     credentialsId: 'svc-nixl-il-artifactory-token'
     parallel: true
     run: .ci/scripts/build-sanity-image.sh sglang "$(pwd)/pr-wheels-${arch}"

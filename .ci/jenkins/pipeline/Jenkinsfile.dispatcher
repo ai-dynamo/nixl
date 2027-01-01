@@ -4,7 +4,8 @@
  * Dispatcher pipeline for the NIXL CI.
  * This is the entry point triggered by the GitHub webhook (via the
  * nixl-ci-dispatcher job). It aborts stale runs for the same PR, updates the
- * commit status, and fans out to the leaf jobs (non-gpu, gpu, dl-gpu, ...).
+ * commit status, runs nixl-ci-prebuild to have the shared images ready, and fans
+ * out to the leaf jobs (non-gpu, gpu, dl-gpu, ...).
  * On PR runs it fans out only to the jobs selected by .ci/path-filters.yaml
  * for the PR's changed paths, and posts a green "skipped" status for the rest
  * (see .ci/docs/ci-overview.md, "Path filtering").
@@ -374,6 +375,16 @@ try {
     // leaf's branch red without failing the build, and all branches run to
     // completion regardless of sibling failures.
     if (run) {
+        // Build what the jobs share once, before they start. This is only a cache: if
+        // it fails, the stage turns red and each job builds the images it is missing.
+        stage('Prebuild') {
+            catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE', catchInterruptions: false) {
+                build job: 'nixl-ci-prebuild', parameters: [
+                    string(name: 'sha1', value: mergedSHA),
+                    string(name: 'githubData', value: VARIABLE_FROM_POST)
+                ], wait: true
+            }
+        }
         parallel(run.collectEntries { branchName, leaf ->
             [(branchName): {
                 catchError(buildResult: 'SUCCESS', stageResult: 'FAILURE', catchInterruptions: false) {
