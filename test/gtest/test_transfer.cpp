@@ -901,6 +901,57 @@ TEST_P(TestTransfer, EmptyNotificationPayload) {
         getAgent(0), getAgentName(0), getAgent(1), getAgentName(1), repeat, num_threads, "");
 }
 
+TEST_P(TestTransfer, MooncakeRejectsEmbeddedNulBeforeWrite) {
+    if (getBackendName() != "MOONCAKE") {
+        GTEST_SKIP() << "The Mooncake C API takes NUL-terminated notifications";
+    }
+
+    // Cross the thread-pool fixture's split threshold. Its notification is
+    // sent only after the writes finish, too late to reject a bad payload.
+    auto &sender = getAgent(0);
+    auto &receiver = getAgent(1);
+    std::vector<MemBuffer> local, remote;
+    createRegisteredMem(sender, 64, 257, DRAM_SEG, local);
+    createRegisteredMem(receiver, 64, 257, DRAM_SEG, remote);
+    fillPayloads(local, 1);
+    fillPayloads(remote, 0);
+    exchangeMD(0, 1);
+
+    nixl_opt_args_t opts;
+    opts.notif = std::string("a\0b", 3);
+    nixlXferReqH *req = nullptr;
+    ASSERT_EQ(NIXL_SUCCESS,
+              sender.createXferReq(NIXL_WRITE,
+                                   makeDescList<nixlBasicDesc>(local, DRAM_SEG),
+                                   makeDescList<nixlBasicDesc>(remote, DRAM_SEG),
+                                   getAgentName(1),
+                                   req,
+                                   &opts));
+    {
+        const LogIgnoreGuard payload("Mooncake notifications cannot carry NUL bytes");
+        const LogIgnoreGuard notify("while sending notification to agent");
+        const LogIgnoreGuard post("failed to post the transfer request");
+        EXPECT_EQ(NIXL_ERR_INVALID_PARAM, sender.genNotif(getAgentName(1), *opts.notif));
+        EXPECT_EQ(NIXL_ERR_INVALID_PARAM, sender.postXferReq(req));
+    }
+    ASSERT_TRUE(wait_until_true([&]() { return sender.getXferStatus(req) != NIXL_IN_PROG; }));
+    EXPECT_EQ(NIXL_ERR_INVALID_PARAM, sender.getXferStatus(req));
+    checkPayloads(remote, 0);
+
+    // A post-time override replaces the request default, even when empty.
+    opts.notif = "";
+    const auto status = sender.postXferReq(req, &opts);
+    ASSERT_TRUE(status == NIXL_SUCCESS || status == NIXL_IN_PROG);
+    ASSERT_TRUE(wait_until_true([&]() { return sender.getXferStatus(req) != NIXL_IN_PROG; }));
+    EXPECT_EQ(NIXL_SUCCESS, sender.getXferStatus(req));
+    checkPayloads(remote, 1);
+    verifyNotifs(receiver, getAgentName(0), 1, "");
+    EXPECT_EQ(NIXL_SUCCESS, sender.releaseXferReq(req));
+    invalidateMD(0, 1);
+    deregisterMem(sender, local, DRAM_SEG);
+    deregisterMem(receiver, remote, DRAM_SEG);
+}
+
 // Waits on a completion monitor for notifying requests. The largest one is split
 // by a thread pool.
 TEST_P(TestTransfer, CompletionMonitorWaitAll) {
