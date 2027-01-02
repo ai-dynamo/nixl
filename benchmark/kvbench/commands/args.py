@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -159,7 +159,15 @@ def nixl_bench_args(func):
         "--device_list", type=str, help="Comma-separated device names (default: all)"
     )(func)
     func = click.option(
-        "--runtime_type", type=str, help="Type of runtime to use [ETCD] (default: ETCD)"
+        "--runtime_type",
+        type=str,
+        help="Type of runtime to use [ETCD, ASIO] (default: ETCD)",
+    )(func)
+    func = click.option(
+        "--asio_address", type=str, help="Initiator IP address for the ASIO runtime"
+    )(func)
+    func = click.option(
+        "--asio_port", type=click.IntRange(0, 65535), help="Port for the ASIO runtime"
     )(func)
     func = click.option(
         "--etcd_endpoints",
