@@ -6,7 +6,23 @@ set -euo pipefail
 binary=${1:?pass the path to nixlbench}
 port=${2:-23075}
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+pid_a=
+pid_b=
+cleanup() {
+    trap '' HUP INT TERM
+    local pid
+    for pid in "$pid_a" "$pid_b"; do
+        if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; fi
+    done
+    for pid in "$pid_a" "$pid_b"; do
+        if [[ -n $pid ]]; then wait "$pid" 2>/dev/null || true; fi
+    done
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 head -c 4096 /dev/zero > "$work/payload"
 head -c 4096 /dev/zero | tr '\000' '\377' >> "$work/payload"
 common=(--runtime_type ASIO --asio_address 127.0.0.1 --asio_port "$port"
@@ -15,16 +31,18 @@ common=(--runtime_type ASIO --asio_address 127.0.0.1 --asio_port "$port"
         --max_batch_size 2 --num_iter 16 --warmup_iter 16)
 run_pair() {
     local direction=$1 first=$2 second=$3 expected=$4
-    local left=() right=() a=0 b=0
-    if [[ $first == yes ]]; then left=(--payload_file "$work/payload"); fi
-    if [[ $second == yes ]]; then right=(--payload_file "$work/payload"); fi
-    timeout 20s "$binary" "${common[@]}" --op_type "$direction" "${left[@]}" >"$work/a" 2>&1 &
-    local pid_a=$!
+    local left=(--op_type "$direction") right=(--op_type "$direction") a=0 b=0
+    if [[ $first == yes ]]; then left+=(--payload_file "$work/payload"); fi
+    if [[ $second == yes ]]; then right+=(--payload_file "$work/payload"); fi
+    timeout --kill-after=2s 20s "$binary" "${common[@]}" "${left[@]}" >"$work/a" 2>&1 &
+    pid_a=$!
     sleep 1
-    timeout 20s "$binary" "${common[@]}" --op_type "$direction" "${right[@]}" >"$work/b" 2>&1 &
-    local pid_b=$!
+    timeout --kill-after=2s 20s "$binary" "${common[@]}" "${right[@]}" >"$work/b" 2>&1 &
+    pid_b=$!
     wait "$pid_a" || a=$?
+    pid_a=
     wait "$pid_b" || b=$?
+    pid_b=
     if ((a != expected || b != expected)); then
         cat "$work/a" "$work/b" >&2
         return 1

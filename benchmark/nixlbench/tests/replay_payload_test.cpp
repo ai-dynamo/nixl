@@ -7,6 +7,7 @@
 #include "utils/scope_guard.h"
 
 #include <cstdlib>
+#include <iostream>
 #include <unistd.h>
 
 namespace {
@@ -31,7 +32,7 @@ reject(F operation) {
 } // namespace
 
 int
-main() {
+main() try {
     using namespace nixlbench;
     char path[] = "nixlbench-payload-XXXXXX";
     const auto fd = mkstemp(path);
@@ -86,4 +87,9 @@ main() {
         dst.pop_back();
         reject([&] { verifyPayload(data, dst); });
     }
+}
+
+catch (const std::exception &error) {
+    std::cerr << error.what() << '\n';
+    return EXIT_FAILURE;
 }
