@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -161,6 +161,7 @@ NB_ARG_STRING(scheme, XFERBENCH_SCHEME_PAIRWISE, "Scheme: pairwise, manytoone, o
 NB_ARG_STRING(mode, XFERBENCH_MODE_SG, "MODE: SG (Single GPU per proc), MG (Multi GPU per proc)");
 NB_ARG_STRING(op_type, XFERBENCH_OP_WRITE, "Op type: READ, WRITE, QUERY");
 NB_ARG_BOOL(check_consistency, false, "Enable Consistency Check");
+NB_ARG_STRING(payload_file, "", "Replay and verify one local binary batch on both UCX peers");
 NB_ARG_UINT64(total_buffer_size,
               8LL * 1024 * (1 << 20),
               "Total buffer size across device for each process");
@@ -453,6 +454,7 @@ std::string xferBenchConfig::scheme = "";
 std::string xferBenchConfig::mode = "";
 std::string xferBenchConfig::op_type = "";
 bool xferBenchConfig::check_consistency = false;
+std::string xferBenchConfig::payload_file;
 size_t xferBenchConfig::total_buffer_size = 0;
 bool xferBenchConfig::recreate_xfer = false;
 int xferBenchConfig::num_initiator_dev = 0;
@@ -1013,6 +1015,7 @@ xferBenchConfig::loadParams(void) {
         return -1;
     }
     check_consistency = NB_ARG(check_consistency);
+    payload_file = NB_ARG(payload_file);
     if (backend == XFERBENCH_BACKEND_DAOS && daos_mount_path.empty() &&
         (op_type == XFERBENCH_OP_READ || check_consistency)) {
         std::cerr << "DAOS READ and consistency checks require --daos_mount_path" << std::endl;
@@ -1290,6 +1293,31 @@ xferBenchConfig::loadParams(void) {
             std::cerr << std::string(20, '*') << std::endl;
             return -1;
         }
+    }
+
+    if (!payload_file.empty()) {
+        if (worker_type != XFERBENCH_WORKER_NIXL || backend != XFERBENCH_BACKEND_UCX ||
+            runtime_type != XFERBENCH_RT_ASIO || !IS_PAIRWISE_AND_SG() ||
+            (op_type != XFERBENCH_OP_READ && op_type != XFERBENCH_OP_WRITE) ||
+            num_initiator_dev != 1 || num_target_dev != 1 || num_threads != 1 || use_device_api ||
+            check_consistency || duration_seconds != 0 ||
+            randomize_location_mode != XFERBENCH_RANDOMIZE_LOCATION_MODE_NONE ||
+            pipeline_depth != 1 || batch_repeat != 1 || start_block_size != max_block_size ||
+            start_batch_size != max_batch_size || !max_block_size || !max_batch_size ||
+            max_batch_size > total_buffer_size / max_block_size) {
+            std::cerr << "--payload_file needs a fixed, non-overlapping READ or WRITE batch "
+                      << "on two ASIO/UCX pairwise SG peers with one device, worker, repeat and "
+                      << "pipeline slot. Disable randomization, Device API and --check_consistency."
+                      << std::endl;
+            return -1;
+        }
+#if !HAVE_CUDA
+        if (initiator_seg_type != XFERBENCH_SEG_TYPE_DRAM ||
+            target_seg_type != XFERBENCH_SEG_TYPE_DRAM) {
+            std::cerr << "--payload_file requires CUDA for VRAM" << std::endl;
+            return -1;
+        }
+#endif
     }
 
     if ((max_block_size * max_batch_size) > (total_buffer_size / num_initiator_dev)) {

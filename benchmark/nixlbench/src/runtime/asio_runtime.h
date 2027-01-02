@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -146,9 +146,15 @@ public:
         // barrier message, already received, still completes the barrier
         (void)trySend(
             asio_msg_type_t::BARRIER, barrier_name.data(), barrier_name.size(), finishing);
-        recvWait(asio_msg_type_t::BARRIER,
-                 [&](const std::string &data) { return data == barrier_name; });
-        return 0;
+        // A differently configured start barrier is a negotiation failure. Consume
+        // it immediately on both peers instead of waiting for a second start message.
+        bool matches = false;
+        recvWait(asio_msg_type_t::BARRIER, [&](const std::string &data) {
+            matches = data == barrier_name;
+            return matches ||
+                (barrier_name.starts_with("start_barrier/") && data.starts_with("start_barrier/"));
+        });
+        return matches ? 0 : -1;
     }
 
 private:
