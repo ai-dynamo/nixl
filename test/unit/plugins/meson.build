@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -72,6 +72,10 @@ if enabled_plugins.get('MOONCAKE')
     elif libtransfer_engine.found() and not disable_mooncake_backend
         subdir('mooncake')
     endif
+endif
+
+if is_variable('hf3fs_kv_backend_interface')
+    subdir('hf3fs_kv')
 endif
 
 hf3fs_lib_path = '/usr/lib/'

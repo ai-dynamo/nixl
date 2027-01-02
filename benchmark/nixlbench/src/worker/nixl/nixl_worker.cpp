@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -371,10 +371,10 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         backend_params["payload_bytes"] = std::to_string(xferBenchConfig::wqs_payload_bytes);
         backend_params["use_hugepages"] = xferBenchConfig::use_hugepages ? "true" : "false";
         backend_params["key_prefix"] = xferBenchConfig::wqs_key_prefix;
-        struct timeval tv;
-        gettimeofday(&tv, nullptr);
-        wqs_run_prefix_ = "nixlbench/" + name + "/" + std::to_string(getpid()) + "/" +
-            std::to_string(tv.tv_sec * 1000000ULL + tv.tv_usec) + "/";
+    } else if (xferBenchConfig::backend == XFERBENCH_BACKEND_HF3FS_KV) {
+        for (const auto &[key, value] : xferBenchConfig::hf3fs_kv_params) {
+            backend_params[key] = value;
+        }
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_REDIS)) {
         // getPluginParams() pre-fills the plugin's advertised defaults, which take
         // precedence over REDIS_* env vars in fromBackendParams. Clear them so
@@ -488,6 +488,13 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
     } else {
         std::cerr << "Unsupported NIXLBench backend: " << xferBenchConfig::backend << std::endl;
         exit(EXIT_FAILURE);
+    }
+
+    if (xferBenchConfig::usesWholeObjects()) {
+        struct timeval tv;
+        gettimeofday(&tv, nullptr);
+        object_prefix_ = "nixlbench/" + name + "/" + std::to_string(getpid()) + "/" +
+            std::to_string(tv.tv_sec * 1000000ULL + tv.tv_usec) + "/";
     }
 
     if (xferBenchConfig::plugin_parameters) {
@@ -1240,8 +1247,9 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
     // REDIS stays an independent backend (putRedis seeding), but remote values
     // use OBJ_SEG addressing semantics. Handle it before isObjStorageBackend()
     // so REDIS does not enter the S3/Azure putObj registration path.
-    if (xferBenchConfig::backend == XFERBENCH_BACKEND_WQS) {
-        std::cout << "WQS objects will be registered for each block size and batch" << std::endl;
+    if (xferBenchConfig::usesWholeObjects()) {
+        std::cout << xferBenchConfig::backend
+                  << " objects will be registered for each block size and batch" << std::endl;
     } else if (xferBenchConfig::backend == XFERBENCH_BACKEND_REDIS) {
         struct timeval tv;
         gettimeofday(&tv, nullptr);
@@ -1521,9 +1529,9 @@ xferBenchNixlWorker::deallocateMemory(std::vector<std::vector<xferBenchIOV>> &io
         for (const auto &region : remote_regs_) {
             num_objs += region.iovs().size();
         }
-        if (xferBenchConfig::backend == XFERBENCH_BACKEND_WQS) {
-            std::cout << "Releasing " << num_objs
-                      << " WQS registrations; objects remain for storage eviction" << std::endl;
+        if (xferBenchConfig::usesWholeObjects()) {
+            std::cout << "Releasing " << num_objs << " " << xferBenchConfig::backend
+                      << " registrations; objects remain for storage eviction" << std::endl;
         } else {
             std::cout << "Removing " << num_objs << " objects" << std::endl;
         }
@@ -1641,7 +1649,7 @@ xferBenchNixlWorker::exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &l
     std::vector<std::vector<xferBenchIOV>> res;
     int desc_str_sz;
 
-    if (xferBenchConfig::backend == XFERBENCH_BACKEND_WQS) {
+    if (xferBenchConfig::usesWholeObjects()) {
         remote_regs_.clear();
         nixl_opt_args_t options;
         options.backends.push_back(backend_engine);
@@ -1649,15 +1657,16 @@ xferBenchNixlWorker::exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &l
             std::vector<xferBenchIOV> objects;
             objects.reserve(local.size());
             for (const auto &iov : local) {
-                if (next_wqs_object_ > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
-                    std::cerr << "WQS benchmark object IDs exhausted" << std::endl;
+                if (next_object_id_ > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+                    std::cerr << "Benchmark object IDs exhausted" << std::endl;
                     std::exit(EXIT_FAILURE);
                 }
-                const int id = static_cast<int>(next_wqs_object_++);
-                objects.emplace_back(0, iov.len, id, wqs_run_prefix_ + std::to_string(id));
+                const int id = static_cast<int>(next_object_id_++);
+                objects.emplace_back(0, iov.len, id, object_prefix_ + std::to_string(id));
             }
             const auto descriptors = iovListToNixlRegDlist(objects, OBJ_SEG);
-            CHECK_NIXL_ERROR(agent->registerMem(descriptors, &options), "register WQS objects");
+            CHECK_NIXL_ERROR(agent->registerMem(descriptors, &options),
+                             "register benchmark objects");
             remote_regs_.emplace_back(*agent, backend_engine, OBJ_SEG, objects);
             if (xferBenchConfig::op_type == XFERBENCH_OP_READ) {
                 for (const auto &iov : local) {
@@ -1665,8 +1674,11 @@ xferBenchNixlWorker::exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &l
                                 XFERBENCH_TARGET_BUFFER_ELEMENT,
                                 iov.len);
                 }
-                CHECK_NIXL_ERROR(transferObjects(NIXL_WRITE, local, objects),
-                                 "seed WQS READ objects");
+                const auto status = transferObjects(NIXL_WRITE, local, objects);
+                if (signaled()) {
+                    return {};
+                }
+                CHECK_NIXL_ERROR(status, "seed READ objects");
                 for (const auto &iov : local) {
                     std::memset(reinterpret_cast<void *>(iov.addr),
                                 XFERBENCH_INITIATOR_BUFFER_ELEMENT,
@@ -1882,6 +1894,16 @@ xferBenchNixlWorker::exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &l
     return res;
 }
 
+static constexpr auto cleanup_drain_timeout = std::chrono::seconds(10);
+
+[[noreturn]] static void
+abortTransferCleanup() {
+    // Returning would let the caller free buffers still owned by the backend.
+    std::cerr << "Could not release a transfer request or its descriptors; "
+              << "exiting before buffer teardown" << std::endl;
+    std::_Exit(EXIT_FAILURE);
+}
+
 nixl_status_t
 xferBenchNixlWorker::transferObjects(nixl_xfer_op_t operation,
                                      const std::vector<xferBenchIOV> &local,
@@ -1896,23 +1918,24 @@ xferBenchNixlWorker::transferObjects(nixl_xfer_op_t operation,
     if (status != NIXL_SUCCESS) {
         return status;
     }
-    status = agent->postXferReq(request, &options);
+    status = signaled() ? NIXL_ERR_CANCELED : agent->postXferReq(request, &options);
     while (status == NIXL_IN_PROG && !signaled()) {
         std::this_thread::yield();
         status = agent->getXferStatus(request);
     }
-    const auto released = agent->releaseXferReq(request);
-    if (status == NIXL_IN_PROG) {
-        return NIXL_ERR_CANCELED;
+    // On interruption, drain the outstanding request before its buffers can be freed.
+    const auto deadline = std::chrono::steady_clock::now() + cleanup_drain_timeout;
+    if (!nixlbench::releaseRequestHandle(*agent, request, deadline, status == NIXL_IN_PROG)) {
+        abortTransferCleanup();
     }
-    return status == NIXL_SUCCESS ? released : status;
+    return signaled() ? NIXL_ERR_CANCELED : status;
 }
 
 bool
 xferBenchNixlWorker::validateTransfer(bool is_initiator,
                                       std::vector<std::vector<xferBenchIOV>> &local,
                                       std::vector<std::vector<xferBenchIOV>> &remote) {
-    if (xferBenchConfig::backend != XFERBENCH_BACKEND_WQS || !xferBenchConfig::check_consistency ||
+    if (!xferBenchConfig::usesWholeObjects() || !xferBenchConfig::check_consistency ||
         !is_initiator || xferBenchConfig::op_type != XFERBENCH_OP_WRITE) {
         return xferBenchWorker::validateTransfer(is_initiator, local, remote);
     }
@@ -1938,7 +1961,7 @@ xferBenchNixlWorker::validateTransfer(bool is_initiator,
             if (!std::all_of(bytes, bytes + iov.len, [](uint8_t value) {
                     return value == XFERBENCH_INITIATOR_BUFFER_ELEMENT;
                 })) {
-                std::cerr << "WQS write consistency check failed" << std::endl;
+                std::cerr << "Whole-object write consistency check failed" << std::endl;
                 return false;
             }
         }
@@ -2136,19 +2159,13 @@ postSlot(nixlAgent *agent,
     return NIXL_SUCCESS;
 }
 
-// Reuse the same release deadline across all requests in a cleanup pass.
-static constexpr auto cleanup_drain_timeout = std::chrono::seconds(10);
-
 static void
 releaseSlotHandles(nixlAgent *agent,
                    slotState &slot,
                    std::chrono::steady_clock::time_point deadline) {
     if (!nixlbench::releaseTransferHandles(
             *agent, slot.req, slot.prep_local_dlist, slot.prep_remote_dlist, deadline)) {
-        // Returning would let the caller deregister or free buffers still owned by the backend.
-        std::cerr << "Could not release a transfer request or its descriptors; "
-                  << "exiting before buffer teardown" << std::endl;
-        std::_Exit(EXIT_FAILURE);
+        abortTransferCleanup();
     }
     slot.in_flight = false;
 }
@@ -2863,6 +2880,13 @@ execQuery(nixlAgent *agent,
             // transfer_duration; prepare_/post_duration stay zero.
             thread_stats.transfer_duration.add(timer.lap());
 
+            // Verify the last batch after recording its latency. A miss is a successful query.
+            if (rc == NIXL_SUCCESS && i == num_iter - 1 && xferBenchConfig::check_consistency &&
+                xferBenchConfig::backend == XFERBENCH_BACKEND_HF3FS_KV &&
+                (resp.size() != remote_iov.size() ||
+                 std::any_of(resp.begin(), resp.end(), [](const auto &hit) { return !hit; }))) {
+                rc = NIXL_ERR_NOT_FOUND;
+            }
             if (__builtin_expect(rc != NIXL_SUCCESS, 0)) {
                 std::cerr << "queryMem failed: " << nixlEnumStrings::statusStr(rc) << std::endl;
 #pragma omp atomic write
@@ -2887,6 +2911,10 @@ xferBenchNixlWorker::transfer(size_t block_size,
     if (xferBenchConfig::duration_seconds > 0 && rt->getSize() != 1) {
         std::cerr << "Duration mode currently requires a single process" << std::endl;
         return std::variant<xferBenchStats, int>(-1);
+    }
+    // An interrupted READ seed leaves the object lists incomplete.
+    if (xferBenchConfig::usesWholeObjects() && signaled()) {
+        return -1;
     }
     const auto plan = xferBenchConfig::iterationPlan(block_size);
     const int num_iter = plan.num_iter;

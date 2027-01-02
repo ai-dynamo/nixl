@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 memos_key_tests = executable(
@@ -81,3 +81,9 @@ if gtest_dep.found()
 else
   message('GoogleTest not found. Skipping NIXLBench tests.')
 endif
+
+test('hf3fs_kv_integration', find_program('bash'),
+     args: [files('hf3fs_kv_integration_test.sh'), nixlbench_target],
+     env: ['NIXL_PLUGIN_DIR=' + join_paths(nixl_lib_path, 'plugins')],
+     timeout: 180,
+     suite: 'nixlbench')
