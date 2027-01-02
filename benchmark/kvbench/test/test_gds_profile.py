@@ -245,6 +245,7 @@ def test_asio_endpoint_omitted(model_args, benchmark_child):
     "options",
     [
         ["--asio_port", "12345"],
+        ["--runtime_type", "ASIO", "--asio_port", "0"],
         ["--runtime_type", "ASIO", "--asio_port", "65536"],
         ["--runtime_type", "ASIO", "--asio_address", "invalid"],
     ],

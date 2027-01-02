@@ -167,7 +167,7 @@ def nixl_bench_args(func):
         "--asio_address", type=str, help="Initiator IP address for the ASIO runtime"
     )(func)
     func = click.option(
-        "--asio_port", type=click.IntRange(0, 65535), help="Port for the ASIO runtime"
+        "--asio_port", type=click.IntRange(1, 65535), help="Port for the ASIO runtime"
     )(func)
     func = click.option(
         "--etcd_endpoints",
