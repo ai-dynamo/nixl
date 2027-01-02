@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -188,3 +188,70 @@ def test_ucx_plan_preserves_memory_mapping(model_args):
     params = json.loads(result.output)[0]
     assert params["initiator_seg_type"] == "VRAM"
     assert params["target_seg_type"] == "DRAM"
+
+
+@pytest.mark.parametrize("address", ["192.0.2.1", "2001:db8::1"])
+def test_asio_endpoint_plan_and_profile(model_args, benchmark_child, address):
+    args = model_args + [
+        "--backend",
+        "UCX",
+        "--source",
+        "memory",
+        "--runtime_type",
+        "ASIO",
+        "--asio_address",
+        address,
+        "--asio_port",
+        "23456",
+    ]
+    runner = CliRunner()
+    plan = runner.invoke(cli, ["plan", *args, "--format", "json"])
+    assert plan.exit_code == 0, plan.output
+    params = json.loads(plan.output)[0]
+    assert params["asio_address"] == address
+    assert params["asio_port"] == 23456
+    text = runner.invoke(cli, ["plan", *args])
+    assert text.exit_code == 0, text.output
+    assert f"--asio_address {address}" in text.output
+    assert "--asio_port 23456" in text.output
+    profile = runner.invoke(cli, ["profile", *args])
+    assert profile.exit_code == 0, profile.output
+    argv = benchmark_child.read_text().splitlines()
+    dispatched = dict(zip(argv[::2], argv[1::2]))
+    assert dispatched["--runtime_type"] == "ASIO"
+    assert dispatched["--asio_address"] == address
+    assert dispatched["--asio_port"] == "23456"
+
+
+def test_asio_endpoint_omitted(model_args, benchmark_child):
+    args = model_args + [
+        "--backend",
+        "UCX",
+        "--source",
+        "memory",
+        "--runtime_type",
+        "ASIO",
+    ]
+    runner = CliRunner()
+    plan = runner.invoke(cli, ["plan", *args, "--format", "json"])
+    assert plan.exit_code == 0, plan.output
+    assert "asio_" not in plan.output
+    profile = runner.invoke(cli, ["profile", *args])
+    assert profile.exit_code == 0, profile.output
+    assert "--asio_" not in benchmark_child.read_text()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--asio_port", "12345"],
+        ["--runtime_type", "ASIO", "--asio_port", "0"],
+        ["--runtime_type", "ASIO", "--asio_port", "65536"],
+        ["--runtime_type", "ASIO", "--asio_address", "invalid"],
+    ],
+)
+def test_invalid_asio_endpoint_does_not_launch(model_args, benchmark_child, options):
+    args = model_args + ["--backend", "UCX", "--source", "memory", *options]
+    profile = CliRunner().invoke(cli, ["profile", *args])
+    assert profile.exit_code != 0
+    assert not benchmark_child.exists()

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import shlex
+from ipaddress import ip_address
 from typing import Optional
 
 from models.model_config import ModelConfig
@@ -80,6 +82,8 @@ class NIXLBench:
         # Additional nixlbench arguments
         large_blk_iter_ftr=16,
         recreate_xfer=False,
+        asio_address=None,
+        asio_port=None,
     ):
         """
         Initialize a NIXLBench instance with benchmark configuration.
@@ -110,6 +114,8 @@ class NIXLBench:
             num_threads (int, optional): Number of threads. Defaults to 1.
             op_type (str, optional): Operation type. Defaults to "WRITE".
             posix_api_type (str, optional): POSIX API type. Defaults to "AIO".
+            asio_address (str, optional): Initiator IP for the ASIO runtime.
+            asio_port (int, optional): ASIO port on the initiator.
             runtime_type (str, optional): Runtime type. Defaults to "ETCD".
             scheme (str, optional): Communication scheme. Defaults to "pairwise".
             start_batch_size (int, optional): Starting batch size. Defaults to 1.
@@ -160,6 +166,14 @@ class NIXLBench:
         self.op_type = op_type
         self.posix_api_type = posix_api_type
         self.runtime_type = runtime_type
+        if (
+            asio_address is not None or asio_port is not None
+        ) and runtime_type != "ASIO":
+            raise ValueError("ASIO endpoint options require --runtime_type ASIO")
+        self.asio_address = (
+            str(ip_address(asio_address)) if asio_address is not None else None
+        )
+        self.asio_port = asio_port
         self.scheme = scheme
         self.start_batch_size = start_batch_size
         self.start_block_size = start_block_size
@@ -351,6 +365,8 @@ class NIXLBench:
             "op_type": self.op_type,
             "posix_api_type": self.posix_api_type,
             "runtime_type": self.runtime_type,
+            "asio_address": self.asio_address,
+            "asio_port": self.asio_port,
             "scheme": self.scheme,
             "start_batch_size": self.start_batch_size,
             "start_block_size": self.start_block_size,
@@ -412,6 +428,8 @@ class NIXLBench:
             "op_type": "WRITE",
             "posix_api_type": "AIO",
             "runtime_type": "ETCD",
+            "asio_address": None,
+            "asio_port": None,
             "scheme": "pairwise",
             "start_batch_size": 1,
             "start_block_size": 4096,
@@ -465,7 +483,7 @@ class NIXLBench:
         # For JSON output, include all parameters (including defaults)
         if format == "json" or format == "csv":
             # Start with defaults, then update with actual non-null params to override defaults
-            merged_params = defaults.copy()
+            merged_params = {k: v for k, v in defaults.items() if v is not None}
             # Only update with non-null values from params
             for key, value in params.items():
                 if value is not None:
@@ -474,6 +492,8 @@ class NIXLBench:
         else:  # for text format, exclude defaults to keep command concise
             for name, value in params.items():
                 if should_include(name, value):
+                    if name == "asio_address":
+                        value = shlex.quote(value)
                     command_parts.append(f"--{name} {value}")
 
             command = " \\\n    ".join(command_parts)

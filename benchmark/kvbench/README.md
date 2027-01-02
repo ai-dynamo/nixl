@@ -364,7 +364,9 @@ These arguments are used by both `plan` and `profile` commands:
 | `--enable_pt` | Enable progress thread |
 | `--progress_threads` |  Number of progress threads (default: 0) |
 | `--device_list` | Comma-separated device names (default: all) |
-| `--runtime_type` | Type of runtime to use [ETCD] (default: ETCD) |
+| `--runtime_type` | Type of runtime to use [ETCD, ASIO] (default: ETCD) |
+| `--asio_address` | Initiator IP address for ASIO (native default: 127.0.0.1) |
+| `--asio_port` | Port on the initiator for ASIO (native default: 12345) |
 | `--etcd-endpoints` | ETCD server URL for coordination (default: http://localhost:2379) |
 | `--storage_enable_direct` | Enable direct I/O for storage operations |
 | `--filepath` | File path for storage operations |
@@ -449,6 +451,19 @@ Benchmark the performance of one traffic pattern. The pattern is run in multiple
 ## Examples
 
 ### KVBench Examples
+
+#### Two hosts with ASIO
+
+For a pairwise UCX run, pass the same initiator IP and port to both
+instances. Start the initiator first. Use `plan` to inspect the command
+or `profile` to run it on each host.
+
+```bash
+python main.py plan --model examples/model_qwen3_8b.yaml \
+  --model_config examples/layer-tp1-pp1.yaml --isl 64 --num_requests 1 \
+  --backend UCX --source memory --destination memory --runtime_type ASIO \
+  --asio_address "$INITIATOR_IP" --asio_port 23456
+```
 
 #### DeepSeek R1 with Block Access (TP=1, PP=16)
 ```bash
