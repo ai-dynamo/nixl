@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -39,6 +39,10 @@ endif
 
 if 'OBJ' in static_plugins
     nixl_lib_deps += [ obj_backend_interface ]
+endif
+
+if 'HF3FS_KV' in static_plugins
+    nixl_lib_deps += [hf3fs_kv_backend_interface]
 endif
 
 if 'REDIS' in static_plugins

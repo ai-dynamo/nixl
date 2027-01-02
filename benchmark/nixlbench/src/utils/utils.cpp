@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -145,10 +145,11 @@ NB_ARG_STRING(runtime_type,
               XFERBENCH_RT_ETCD,
               "Runtime type to use for communication [ETCD, ASIO]");
 NB_ARG_STRING(worker_type, XFERBENCH_WORKER_NIXL, "Type of worker [nixl, nvshmem]");
-NB_ARG_STRING(backend,
-              XFERBENCH_BACKEND_UCX,
-              "Name of NIXL backend [UCX, GDS, GDS_MT, AIS, POSIX, GPUNETIO, MOONCAKE, HF3FS, OBJ, "
-              "REDIS, WQS, GUSLI, AZURE_BLOB, DOCA_MEMOS, DAOS] (only used with nixl worker)");
+NB_ARG_STRING(
+    backend,
+    XFERBENCH_BACKEND_UCX,
+    "Name of NIXL backend [UCX, GDS, GDS_MT, AIS, POSIX, GPUNETIO, MOONCAKE, HF3FS, HF3FS_KV, OBJ, "
+    "REDIS, WQS, GUSLI, AZURE_BLOB, DOCA_MEMOS, DAOS] (only used with nixl worker)");
 NB_ARG_STRING(initiator_seg_type,
               XFERBENCH_SEG_TYPE_DRAM,
               "Type of memory segment for initiator [DRAM, VRAM]. Note: the backend must support "
@@ -207,7 +208,7 @@ NB_ARG_INT32(use_localized,
              "one locality domain (requires enable_vmm)");
 NB_ARG_BOOL(use_hugepages, false, "Allocate data buffers using hugepages (2MB pages)");
 
-// Storage backend (GDS, GDS_MT, AIS, POSIX, HF3FS, OBJ, DAOS) options
+// Storage backend (GDS, GDS_MT, AIS, POSIX, HF3FS, HF3FS_KV, OBJ, DAOS) options
 NB_ARG_STRING(filepath, "", "Directory where storage backends create their benchmark files");
 NB_ARG_STRING(filenames, "", "Comma-separated filenames for storage operations");
 NB_ARG_INT32(num_files, 1, "Number of files used by benchmark");
@@ -380,6 +381,14 @@ NB_ARG_UINT64(daos_max_inflight_per_queue, 1024, "Maximum in-flight DAOS I/O per
 NB_ARG_UINT64(daos_submission_batch_size, 32, "DAOS submission batch size");
 NB_ARG_UINT64(daos_completion_batch_size, 128, "DAOS completion batch size");
 
+NB_ARG_STRING(hf3fs_kv_launcher_path, "", "3FS KVCache launcher file");
+NB_ARG_STRING(hf3fs_kv_table, "", "3FS KVCache benchmark table");
+NB_ARG_STRING(hf3fs_kv_mem_config, "dram", "Host memory mode: dram, auto or dram_zc");
+NB_ARG_UINT64(hf3fs_kv_max_blob_bytes, 4194304, "Maximum 3FS KV payload per object");
+NB_ARG_UINT64(hf3fs_kv_slot_bytes, 6291456, "Registered bytes per object including EC parity");
+NB_ARG_UINT64(hf3fs_kv_batch_size, 8, "Maximum objects per 3FS KV SDK call");
+NB_ARG_UINT64(hf3fs_kv_thread_count, 1, "Worker threads for blocking 3FS KV SDK calls");
+
 // HF3FS options - only used when backend is HF3FS
 NB_ARG_INT32(hf3fs_iopool_size, 64, "Size of io memory pool");
 
@@ -545,6 +554,7 @@ uint64_t xferBenchConfig::daos_num_event_queues = 1;
 uint64_t xferBenchConfig::daos_max_inflight_per_queue = 1024;
 uint64_t xferBenchConfig::daos_submission_batch_size = 32;
 uint64_t xferBenchConfig::daos_completion_batch_size = 128;
+nixl_b_params_t xferBenchConfig::hf3fs_kv_params;
 int xferBenchConfig::hf3fs_iopool_size = 0;
 std::string xferBenchConfig::gusli_client_name = "";
 int xferBenchConfig::gusli_max_simultaneous_requests = 0;
@@ -1149,10 +1159,42 @@ xferBenchConfig::loadParams(void) {
         return -1;
     }
 
-    if (backend == XFERBENCH_BACKEND_WQS &&
+    if (backend == XFERBENCH_BACKEND_HF3FS_KV) {
+        std::string hf3fs_kv_launcher_path = NB_ARG(hf3fs_kv_launcher_path);
+        std::string hf3fs_kv_table = NB_ARG(hf3fs_kv_table);
+        std::string hf3fs_kv_mem_config = NB_ARG(hf3fs_kv_mem_config);
+        uint64_t hf3fs_kv_max_blob_bytes = NB_ARG(hf3fs_kv_max_blob_bytes);
+        uint64_t hf3fs_kv_slot_bytes = NB_ARG(hf3fs_kv_slot_bytes);
+        uint64_t hf3fs_kv_batch_size = NB_ARG(hf3fs_kv_batch_size);
+        uint64_t hf3fs_kv_thread_count = NB_ARG(hf3fs_kv_thread_count);
+
+        if (hf3fs_kv_launcher_path.empty() || hf3fs_kv_table.empty()) {
+            std::cerr << "HF3FS_KV requires --hf3fs_kv_launcher_path and --hf3fs_kv_table"
+                      << std::endl;
+            return -1;
+        }
+        if (max_block_size > hf3fs_kv_max_blob_bytes) {
+            std::cerr << "--max_block_size exceeds --hf3fs_kv_max_blob_bytes" << std::endl;
+            return -1;
+        }
+        if (hf3fs_kv_mem_config == "dram_zc" && hf3fs_kv_max_blob_bytes != hf3fs_kv_slot_bytes) {
+            std::cerr << "HF3FS_KV dram_zc requires slot_bytes == max_blob_bytes" << std::endl;
+            return -1;
+        }
+        hf3fs_kv_params = {{"launcher_path", hf3fs_kv_launcher_path},
+                           {"table", hf3fs_kv_table},
+                           {"mem_config", hf3fs_kv_mem_config},
+                           {"max_blob_bytes", std::to_string(hf3fs_kv_max_blob_bytes)},
+                           {"slot_bytes", std::to_string(hf3fs_kv_slot_bytes)},
+                           {"batch_size", std::to_string(hf3fs_kv_batch_size)},
+                           {"thread_count", std::to_string(hf3fs_kv_thread_count)}};
+    }
+
+    if (usesWholeObjects() &&
         (initiator_seg_type != XFERBENCH_SEG_TYPE_DRAM ||
          randomize_location_mode == XFERBENCH_RANDOMIZE_LOCATION_MODE_BYTE_ALIGNED)) {
-        std::cerr << "WQS requires DRAM initiator buffers and whole-object transfers" << std::endl;
+        std::cerr << backend << " requires DRAM initiator buffers and whole-object transfers"
+                  << std::endl;
         return -1;
     }
 
@@ -1394,11 +1436,11 @@ xferBenchConfig::printConfig() {
     }
     printOption("Worker type (--worker_type=[nixl,nvshmem])", worker_type);
     if (worker_type == XFERBENCH_WORKER_NIXL) {
-        printOption(
-            "Backend "
-            "(--backend=[UCX,GDS,GDS_MT,AIS,POSIX,MOONCAKE,HF3FS,OBJ,REDIS,WQS,GUSLI,AZURE_BLOB,"
-            "DOCA_MEMOS,DAOS])",
-            backend);
+        printOption("Backend "
+                    "(--backend=[UCX,GDS,GDS_MT,AIS,POSIX,MOONCAKE,HF3FS,HF3FS_KV,OBJ,REDIS,WQS,"
+                    "GUSLI,AZURE_BLOB,"
+                    "DOCA_MEMOS,DAOS])",
+                    backend);
         if (backend == XFERBENCH_BACKEND_DOCA_MEMOS) {
             printOption("Keys per thread (--memos_keys_per_thread)",
                         std::to_string(memos_keys_per_thread == 0 ? max_batch_size :
@@ -2285,8 +2327,8 @@ xferBenchUtils::rmObj(const std::string &name) {
     if (xferBenchConfig::backend == XFERBENCH_BACKEND_REDIS) {
         return true;
     }
-    // WQS exposes no NIXL delete operation; benchmark keys remain for storage eviction.
-    if (xferBenchConfig::backend == XFERBENCH_BACKEND_WQS) {
+    // Whole-object backends leave benchmark keys for storage eviction.
+    if (xferBenchConfig::usesWholeObjects()) {
         return true;
     }
     if (xferBenchConfig::backend == XFERBENCH_BACKEND_OBJ) {

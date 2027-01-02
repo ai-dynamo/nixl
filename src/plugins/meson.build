@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -145,6 +145,13 @@ if enabled_plugins.get('UCCL')
     elif libuccl_p2p.found()
         subdir('uccl')
     endif
+endif
+
+if 'HF3FS_KV' in static_plugins and not enabled_plugins.get('HF3FS_KV')
+    error('HF3FS_KV listed in static_plugins must also be enabled')
+endif
+if enabled_plugins.get('HF3FS_KV')
+    subdir('hf3fs_kv')
 endif
 
 hf3fs_lib_path = '/usr/lib/'

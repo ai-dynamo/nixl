@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -52,8 +52,8 @@ private:
     std::vector<GusliDeviceConfig> gusli_devices;
     std::string remote_agent_name;
     std::optional<xferBenchIOV> completion_counter_iov;
-    std::string wqs_run_prefix_;
-    uint64_t next_wqs_object_ = 0;
+    std::string object_prefix_;
+    uint64_t next_object_id_ = 0;
 
 public:
     explicit xferBenchNixlWorker(const std::vector<std::string> &devices);

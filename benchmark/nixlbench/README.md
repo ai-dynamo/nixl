@@ -45,7 +45,7 @@ A comprehensive benchmarking tool for the NVIDIA Inference Xfer Library (NIXL) t
 ## Features
 
 - **Multiple Communication Backends**: UCX, GPUNETIO, Mooncake, Libfabric for network communication
-- **Storage Backend Support**: GDS, GDS_MT, AIS, POSIX, HF3FS, OBJ (S3), AZURE_BLOB,
+- **Storage Backend Support**: GDS, GDS_MT, AIS, POSIX, HF3FS, HF3FS_KV, OBJ (S3), AZURE_BLOB,
   GUSLI, INFINIA, DAOS, WQS for storage operations
 - **Flexible Communication Patterns**:
   - **Pairwise**: Point-to-point communication between pairs
@@ -598,7 +598,7 @@ boundaries, large blocks with multiple workers, and phase warning behavior.
 --config_file PATH         # Configuration file (default: NONE)
 --runtime_type NAME        # Type of runtime to use [ETCD, ASIO] (default: ETCD)
 --worker_type NAME         # Worker to use to transfer data [nixl, nvshmem] (default: nixl)
---backend NAME             # Communication backend [UCX, GDS, GDS_MT, AIS, POSIX, GPUNETIO, MOONCAKE, HF3FS, OBJ, AZURE_BLOB, GUSLI, INFINIA, DAOS, WQS] (default: UCX)
+--backend NAME             # Communication backend [UCX, GDS, GDS_MT, AIS, POSIX, GPUNETIO, MOONCAKE, HF3FS, HF3FS_KV, OBJ, AZURE_BLOB, GUSLI, INFINIA, DAOS, WQS] (default: UCX)
 --benchmark_group NAME     # Name of benchmark group for parallel runs (default: default)
 ```
 
@@ -669,7 +669,7 @@ acknowledgment of its own, at its first poll after the other rank wrote it, so p
 shorten setup but increase load on the etcd server while ranks wait. The 180 s message timeout does
 not depend on the interval.
 
-#### Storage Backend Options (GDS, GDS_MT, AIS, POSIX, HF3FS, OBJ, AZURE_BLOB, DAOS)
+#### Storage Backend Options (GDS, GDS_MT, AIS, POSIX, HF3FS, HF3FS_KV, OBJ, AZURE_BLOB, DAOS)
 ```
 --filepath DIR             # Existing directory where the benchmark files are created (default: current directory)
 --num_files NUM            # Number of files used by benchmark (default: 1)
@@ -826,7 +826,7 @@ NIXLBench can also use an ETCD key-value store for coordination between benchmar
 **ETCD Requirements:**
 - **Optional**: Two-instance UCX, GPUNETIO, Mooncake, and Libfabric runs can use `--runtime_type ASIO` instead.
 - **Required**: Network backends when using `--runtime_type ETCD`.
-- **Optional**: Storage backends (GDS, GDS_MT, AIS, POSIX, HF3FS, OBJ, GUSLI, DAOS) running as single instances.
+- **Optional**: Storage backends (GDS, GDS_MT, AIS, POSIX, HF3FS, HF3FS_KV, OBJ, GUSLI, DAOS) running as single instances.
 - **Required**: Storage backends when ETCD coordination is explicitly requested with `--etcd_endpoints`.
 
 For non-storage backends using `--runtime_type ETCD`, NIXLBench defaults to `http://localhost:2379` when `--etcd_endpoints` is not provided. In that case, an ETCD server must be running on `localhost:2379`; otherwise, provide `--etcd_endpoints` explicitly to point to a custom ETCD server.
@@ -1103,6 +1103,44 @@ EOF
 # NVSHMEM (GPU-only, VRAM required)
 ./nixlbench --etcd_endpoints http://etcd-server:2379 --worker_type nvshmem --initiator_seg_type VRAM --target_seg_type VRAM
 ```
+
+### HF3FS_KV storage backend
+
+Build NIXL with the [native 3FS KVCache plugin](../../src/plugins/hf3fs_kv/README.md).
+Use a dedicated test table. Each run creates unique keys under `nixlbench/`.
+Deregistering memory leaves the objects in the table for eviction.
+
+```bash
+./nixlbench --backend HF3FS_KV --op_type READ --check_consistency \
+  --hf3fs_kv_launcher_path /etc/3fs/kvcache_launcher.toml --hf3fs_kv_table kv_demo \
+  --total_buffer_size 16777216 --start_block_size 65536 --max_block_size 65536 \
+  --start_batch_size 1 --max_batch_size 16
+```
+
+`READ` and `QUERY` populate objects before timing. Use `--pipeline_depth 1` for
+`QUERY`. With `--check_consistency`, the benchmark verifies read data, reads
+back writes, or checks the last query batch for misses. Use DRAM buffers and
+whole blocks. Block-aligned randomization is supported.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--hf3fs_kv_launcher_path` | Required | Local 3FS launcher file |
+| `--hf3fs_kv_table` | Required | KVCache table |
+| `--hf3fs_kv_mem_config` | `dram` | Host memory mode, also accepts `auto` and `dram_zc` |
+| `--hf3fs_kv_max_blob_bytes` | 4194304 | Maximum payload per block |
+| `--hf3fs_kv_slot_bytes` | 6291456 | Space per block including parity |
+| `--hf3fs_kv_batch_size` | 8 | Maximum objects per SDK call |
+| `--hf3fs_kv_thread_count` | 1 | SDK worker threads |
+
+For blocks up to 64 KiB on a chain-replicated table without erasure coding,
+add `--hf3fs_kv_mem_config dram_zc --hf3fs_kv_max_blob_bytes 65536 --hf3fs_kv_slot_bytes 65536`
+to the example. For erasure-coded tables, use `dram` and size each slot for
+the largest payload plus parity.
+
+To run the optional integration test, configure nixlbench with
+`--buildtype=debug`. Set `NIXLBENCH_HF3FS_KV_LAUNCHER` and
+`NIXLBENCH_HF3FS_KV_TABLE` to a launcher path and dedicated test table, then
+run `meson test -C build-bench hf3fs_kv_integration --print-errorlogs`.
 
 ### WQS storage backend
 

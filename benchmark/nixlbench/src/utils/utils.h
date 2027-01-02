@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -105,6 +105,7 @@
 #define XFERBENCH_BACKEND_GPUNETIO "GPUNETIO"
 #define XFERBENCH_BACKEND_MOONCAKE "MOONCAKE"
 #define XFERBENCH_BACKEND_HF3FS "HF3FS"
+#define XFERBENCH_BACKEND_HF3FS_KV "HF3FS_KV"
 #define XFERBENCH_BACKEND_OBJ "OBJ"
 #define XFERBENCH_BACKEND_REDIS "REDIS"
 #define XFERBENCH_BACKEND_WQS "WQS"
@@ -282,6 +283,7 @@ public:
     static uint64_t daos_max_inflight_per_queue;
     static uint64_t daos_submission_batch_size;
     static uint64_t daos_completion_batch_size;
+    static nixl_b_params_t hf3fs_kv_params;
     static int hf3fs_iopool_size;
     static std::string gusli_client_name;
     static int gusli_max_simultaneous_requests;
@@ -328,6 +330,13 @@ public:
     printSeparator(const char sep = '-');
     static std::vector<std::string>
     parseDeviceList();
+
+    // Register a distinct, zero-offset object for each transfer descriptor.
+    static bool
+    usesWholeObjects() {
+        return backend == XFERBENCH_BACKEND_WQS || backend == XFERBENCH_BACKEND_HF3FS_KV;
+    }
+
     // Storage taxonomy predicates. All three derive from backend_mems and are safe to
     // call before the backend is instantiated (using plugin-reported mems) and after
     // (using engine-reported mems). They return false when backend_mems is empty,
