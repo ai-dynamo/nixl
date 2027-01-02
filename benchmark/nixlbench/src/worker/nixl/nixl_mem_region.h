@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -20,6 +20,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <string>
 #include <utility>
 #include <vector>
 #include <unistd.h>
@@ -38,7 +39,9 @@
 
 // Convert a vector of xferBenchIOV into a nixl_reg_dlist_t of the given segment type.
 inline nixl_reg_dlist_t
-iovListToNixlRegDlist(const std::vector<xferBenchIOV> &iov_list, nixl_mem_t seg_type) {
+iovListToNixlRegDlist(const std::vector<xferBenchIOV> &iov_list,
+                      nixl_mem_t seg_type,
+                      bool for_query = false) {
     // Size the list up front to avoid re-allocations while filling it.
     nixl_reg_dlist_t dlist(seg_type, iov_list.size());
     for (size_t i = 0; i < iov_list.size(); ++i) {
@@ -47,7 +50,10 @@ iovListToNixlRegDlist(const std::vector<xferBenchIOV> &iov_list, nixl_mem_t seg_
         desc.addr = iov.addr;
         desc.len = iov.len;
         desc.devId = iov.devId;
-        desc.metaInfo = iov.metaInfo;
+        // File queries need the path, but FD registration could parse it as a path-mode spec.
+        if (seg_type != FILE_SEG || for_query) {
+            desc.metaInfo = iov.metaInfo;
+        }
     }
     return dlist;
 }
@@ -55,13 +61,15 @@ iovListToNixlRegDlist(const std::vector<xferBenchIOV> &iov_list, nixl_mem_t seg_
 // RAII wrapper around a backing file descriptor: closes the fd on destruction.
 struct xferFileState {
     int fd = -1;
+    std::string filename;
     uint64_t file_size = 0;
     uint64_t offset = 0;
 
     xferFileState() = default;
 
-    xferFileState(int fd, uint64_t file_size, uint64_t offset) noexcept
+    xferFileState(int fd, std::string filename, uint64_t file_size, uint64_t offset) noexcept
         : fd(fd),
+          filename(std::move(filename)),
           file_size(file_size),
           offset(offset) {}
 
@@ -71,6 +79,7 @@ struct xferFileState {
 
     xferFileState(xferFileState &&o) noexcept
         : fd(std::exchange(o.fd, -1)),
+          filename(std::move(o.filename)),
           file_size(o.file_size),
           offset(o.offset) {}
 
@@ -79,6 +88,7 @@ struct xferFileState {
         if (this != &o) {
             closeFd();
             fd = std::exchange(o.fd, -1);
+            filename = std::move(o.filename);
             file_size = o.file_size;
             offset = o.offset;
         }

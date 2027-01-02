@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -942,7 +942,7 @@ xferBenchNixlWorker::initBasicDescVram(size_t buffer_size, int mem_dev_id) {
 
 // Helper to open a single file with appropriate flags
 static std::optional<xferFileState>
-openFileWithFlags(const std::string &file_name, int flags) {
+openFileWithFlags(std::string file_name, int flags) {
     uint64_t file_size = 0;
     if (XFERBENCH_OP_READ == xferBenchConfig::op_type) {
         struct stat st;
@@ -961,7 +961,7 @@ openFileWithFlags(const std::string &file_name, int flags) {
         return std::nullopt;
     }
 
-    return xferFileState{fd, file_size, 0};
+    return xferFileState{fd, std::move(file_name), file_size, 0};
 }
 
 // Create file descriptors from explicit filenames or auto-generate
@@ -1742,8 +1742,12 @@ xferBenchNixlWorker::exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &l
                     xferBenchIOV iov_remote(iov);
                     iov_remote.addr = file_offset;
                     iov_remote.len = block_size;
-                    iov_remote.devId = remote_fds[fd_idx].fd;
-                    remote_iov_list.push_back(iov_remote);
+                    const auto &file = remote_fds[fd_idx];
+                    iov_remote.devId = file.fd;
+                    if (xferBenchConfig::op_type == XFERBENCH_OP_QUERY) {
+                        iov_remote.metaInfo = file.filename;
+                    }
+                    remote_iov_list.push_back(std::move(iov_remote));
                     fd_idx++;
                     if (fd_idx >= remote_fds.size()) {
                         const std::size_t max_offset_in_blocks =
@@ -1759,7 +1763,7 @@ xferBenchNixlWorker::exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &l
                 std::shuffle(remote_iov_list.begin(), remote_iov_list.end(), default_rng_);
             }
 
-            res.push_back(remote_iov_list);
+            res.push_back(std::move(remote_iov_list));
             if (XFERBENCH_BACKEND_GUSLI == xferBenchConfig::backend) {
                 const size_t max_offset_in_blocks = local_iovs.size() - 1;
                 file_offset = getFileOffset(file_offset, max_offset_in_blocks, block_size);
@@ -2855,7 +2859,8 @@ execQuery(nixlAgent *agent,
                 break;
             }
 
-            nixl_reg_dlist_t desc_list = iovListToNixlRegDlist(remote_iov, getRemoteSegType());
+            auto desc_list =
+                iovListToNixlRegDlist(remote_iov, getRemoteSegType(), /*for_query=*/true);
 
             std::vector<nixl_query_resp_t> resp;
             nixl_status_t rc = agent->queryMem(desc_list, resp, &opt_args);
@@ -2863,6 +2868,13 @@ execQuery(nixlAgent *agent,
             // transfer_duration; prepare_/post_duration stay zero.
             thread_stats.transfer_duration.add(timer.lap());
 
+            // NIXL_SUCCESS does not guarantee all queries hit.
+            if (rc == NIXL_SUCCESS && i == num_iter - 1 && xferBenchConfig::check_consistency &&
+                desc_list.getType() == FILE_SEG &&
+                (resp.size() != remote_iov.size() ||
+                 std::any_of(resp.begin(), resp.end(), [](const auto &hit) { return !hit; }))) {
+                rc = NIXL_ERR_NOT_FOUND;
+            }
             if (__builtin_expect(rc != NIXL_SUCCESS, 0)) {
                 std::cerr << "queryMem failed: " << nixlEnumStrings::statusStr(rc) << std::endl;
 #pragma omp atomic write
