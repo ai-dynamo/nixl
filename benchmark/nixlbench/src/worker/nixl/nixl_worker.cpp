@@ -2727,7 +2727,7 @@ execQuery(nixlAgent *agent,
             // transfer_duration; prepare_/post_duration stay zero.
             thread_stats.transfer_duration.add(timer.lap());
 
-            // A successful query may still miss a file written during pre-population.
+            // NIXL_SUCCESS does not guarantee all queries hit.
             if (rc == NIXL_SUCCESS && i == num_iter - 1 && xferBenchConfig::check_consistency &&
                 desc_list.getType() == FILE_SEG &&
                 (resp.size() != remote_iov.size() ||
