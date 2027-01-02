@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 memos_key_tests = executable(
@@ -81,3 +81,10 @@ if gtest_dep.found()
 else
   message('GoogleTest not found. Skipping NIXLBench tests.')
 endif
+
+replay_payload_tests = executable(
+  'replay_payload_tests',
+  'replay_payload_test.cpp',
+  include_directories: inc_dir,
+)
+test('replay_payload_tests', replay_payload_tests, suite: 'nixlbench')

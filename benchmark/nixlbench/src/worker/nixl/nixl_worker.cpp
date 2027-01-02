@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -26,6 +26,7 @@
 /* CUDA/HIP: include only via headers that load toml++ before HIP (see utils.h).
  * Early hip_runtime.h breaks toml++ on GCC + ROCm (__noinline__ macro). */
 #include <fcntl.h>
+#include <array>
 #include <filesystem>
 #include <iomanip>
 #include "kernels/nixlbench_device_launch.cuh"
@@ -34,6 +35,7 @@
 #include <numeric>
 #include <sstream>
 #include "utils/neuron.h"
+#include "utils/replay_payload.h"
 #include "utils/memos_key.h"
 #include "utils/memos_pipeline.h"
 #include "utils/scope_guard.h"
@@ -1499,6 +1501,11 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
         iov_lists.push_back(std::move(iov_list));
     }
 
+    if (!xferBenchConfig::payload_file.empty() && !replayPayload(false)) {
+        deallocateMemory(iov_lists);
+        return {};
+    }
+
     if (xferBenchConfig::use_device_api && isTarget()) {
         completion_counter_iov = initCompletionCounterVram();
         if (!completion_counter_iov.has_value()) {
@@ -1908,10 +1915,76 @@ xferBenchNixlWorker::transferObjects(nixl_xfer_op_t operation,
     return status == NIXL_SUCCESS ? released : status;
 }
 
+// Only reached for a fixed contiguous batch on a single region on each ASIO peer.
+// Initialization follows registration. Verification follows the final transfer barrier.
+bool
+xferBenchNixlWorker::replayPayload(bool verify) {
+    const auto block = xferBenchConfig::max_block_size;
+    const auto count = xferBenchConfig::max_batch_size;
+    const bool write = xferBenchConfig::op_type == XFERBENCH_OP_WRITE;
+    std::array<uint64_t, 6> status{0, block, count, write, verify, 0};
+    try {
+        if (local_regs_.size() != 1 || local_regs_.front().iovs().size() != 1) {
+            throw std::runtime_error("expected a single registered region");
+        }
+        const auto &iov = local_regs_.front().iovs().front();
+        if (!verify) {
+            replay_bytes_ =
+                nixlbench::readPayload(xferBenchConfig::payload_file, block, count, iov.len);
+        }
+        auto bytes = verify ? nixlbench::Payload(replay_bytes_.size()) :
+                              nixlbench::initialPayload(replay_bytes_, isInitiator(), write);
+        auto *addr = reinterpret_cast<void *>(iov.addr);
+        if (seg_type == DRAM_SEG) {
+            if (verify) {
+                std::memcpy(bytes.data(), addr, bytes.size());
+            } else {
+                std::memcpy(addr, bytes.data(), bytes.size());
+            }
+        } else {
+#if HAVE_CUDA
+            const auto code = verify ?
+                cudaMemcpy(bytes.data(), addr, bytes.size(), cudaMemcpyDeviceToHost) :
+                cudaMemcpy(addr, bytes.data(), bytes.size(), cudaMemcpyHostToDevice);
+            if (code != cudaSuccess || cudaStreamSynchronize(nullptr) != cudaSuccess) {
+                throw std::runtime_error("CUDA replay copy failed");
+            }
+#else
+            throw std::runtime_error("replay requires DRAM or CUDA VRAM");
+#endif
+        }
+        if (verify) {
+            nixlbench::verifyPayload(replay_bytes_, bytes);
+        }
+        status.back() = nixlbench::payloadFingerprint(replay_bytes_);
+        status.front() = 1;
+    }
+    catch (const std::exception &error) {
+        std::cerr << "Payload replay: " << error.what() << std::endl;
+    }
+    // Both ranks must either continue or leave before the next collective.
+    const int peer = 1 - rt->getRank();
+    decltype(status) remote{};
+    if (rt->sendChar(reinterpret_cast<char *>(status.data()), sizeof(status), peer) ||
+        rt->recvChar(reinterpret_cast<char *>(remote.data()), sizeof(remote), peer) ||
+        !status.front() || remote != status) {
+        std::cerr << "Payload check failed or peers disagree" << std::endl;
+        return false;
+    }
+    if (isInitiator()) {
+        std::cout << (verify ? "Verified" : "Loaded") << " payload offset=0 block_size=" << block
+                  << " blocks=" << count << " fnv1a64=" << status.back() << std::endl;
+    }
+    return true;
+}
+
 bool
 xferBenchNixlWorker::validateTransfer(bool is_initiator,
                                       std::vector<std::vector<xferBenchIOV>> &local,
                                       std::vector<std::vector<xferBenchIOV>> &remote) {
+    if (!xferBenchConfig::payload_file.empty()) {
+        return replayPayload(true);
+    }
     if (xferBenchConfig::backend != XFERBENCH_BACKEND_WQS || !xferBenchConfig::check_consistency ||
         !is_initiator || xferBenchConfig::op_type != XFERBENCH_OP_WRITE) {
         return xferBenchWorker::validateTransfer(is_initiator, local, remote);
@@ -3257,9 +3330,26 @@ xferBenchNixlWorker::synchronizeStart() {
     }
 
     if (rt) {
-        int ret = rt->barrier("start_barrier");
-        if (ret != 0) {
-            std::cerr << "Failed to synchronize at start barrier" << std::endl;
+        // Preserve the legacy start message when replay is disabled. Participating
+        // peers must agree on the plan before either allocates registered buffers.
+        using Config = xferBenchConfig;
+        std::string start = "start_barrier";
+        if (!Config::payload_file.empty()) {
+            const auto plan = Config::iterationPlan(Config::max_block_size);
+            start += "/payload-v1/" + Config::op_type + "/" + Config::initiator_seg_type + "/" +
+                Config::target_seg_type + "/" + std::to_string(Config::max_block_size) + "/" +
+                std::to_string(Config::max_batch_size) + "/" + std::to_string(plan.warmup_iter) +
+                "/" + std::to_string(plan.num_iter);
+        }
+        try {
+            if (rt->barrier(start) != 0) {
+                std::cerr << "Start barrier failed. Check --payload_file on both peers and "
+                          << "use matching transfer settings." << std::endl;
+                return -1;
+            }
+        }
+        catch (const std::exception &error) {
+            std::cerr << "Start barrier failed: " << error.what() << std::endl;
             return -1;
         }
         std::cout << "All processes are ready to proceed" << std::endl;

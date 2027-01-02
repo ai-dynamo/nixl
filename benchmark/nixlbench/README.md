@@ -523,6 +523,44 @@ PORT=23456
   --backend UCX --initiator_seg_type VRAM --target_seg_type VRAM
 ```
 
+#### Replay one local payload batch
+
+The flags interface accepts `--payload_file` for two ASIO/UCX peers in pairwise SG mode.
+Use a trusted, seekable local binary file on each peer. Each file must contain exactly
+one batch of consecutive complete blocks, with any scales and padding already present.
+Use the same build and matching transfer settings on both peers, including iteration
+and warmup counts. Both peers must opt in and use identical bytes, geometry and
+direction. Two replay-aware ranks reject a one-sided opt-in or incompatible
+plan at their startup barrier before buffer allocation. File errors are checked
+after registration. Run with bounded timeouts and check both exit statuses.
+
+For example, create a deterministic two-block fixture on both hosts and run the same
+command twice, first on the initiator and then on the target.
+
+```bash
+python3 -c 'from pathlib import Path; Path("blocks.bin").write_bytes(bytes(range(256))*16 + bytes(range(255,-1,-1))*16)'
+./nixlbench --runtime_type ASIO --asio_address "$INITIATOR_IP" --asio_port 23456 \
+  --backend UCX --op_type WRITE --initiator_seg_type DRAM --target_seg_type DRAM \
+  --start_block_size 4096 --max_block_size 4096 --total_buffer_size 8192 \
+  --start_batch_size 2 --max_batch_size 2 --payload_file blocks.bin
+```
+
+For READ the target provides the data. For WRITE the initiator provides it.
+The initiator reports a diagnostic FNV-1a checksum, byte offset zero, block size and count.
+The destination starts with the bitwise complement of the source. Both peers verify
+the final buffer byte for byte after the transfer barrier. All iterations reuse the
+same batch, so a successful final check cannot prove every iteration transferred it.
+File I/O, initialization, device staging and verification are outside the timed interval.
+
+Use one device per peer, one thread, one pipeline slot, one batch repeat and fixed
+iteration counts. Disable location randomization, Device API and `--check_consistency`.
+CUDA builds also accept VRAM. Omit `--payload_file` on both peers to retain the
+existing startup message, initialization and consistency behavior. Keep captures local.
+
+Run the optional two-process DRAM regression on a private host with a free loopback
+port using `bash tests/replay_pair.sh /path/to/nixlbench 23075`. This requires UCX,
+Bash and GNU coreutils. It checks both directions, mixed opt-in and default execution.
+
 **Generic Slurm/Pyxis launch pattern:**
 
 ```bash

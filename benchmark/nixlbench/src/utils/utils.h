@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -191,6 +191,7 @@ public:
     static std::string mode;
     static std::string op_type;
     static bool check_consistency;
+    static std::string payload_file;
     static size_t total_buffer_size;
     static bool recreate_xfer;
     static int num_initiator_dev;
