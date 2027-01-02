@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -961,7 +961,7 @@ openFileWithFlags(std::string file_name, int flags) {
         return std::nullopt;
     }
 
-    return xferFileState{fd, std::move(file_name), file_size};
+    return xferFileState{fd, std::move(file_name), file_size, 0};
 }
 
 // Create file descriptors from explicit filenames or auto-generate

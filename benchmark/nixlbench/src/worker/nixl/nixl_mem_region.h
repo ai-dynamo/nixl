@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -67,10 +67,11 @@ struct xferFileState {
 
     xferFileState() = default;
 
-    xferFileState(int fd, std::string filename, uint64_t file_size) noexcept
+    xferFileState(int fd, std::string filename, uint64_t file_size, uint64_t offset) noexcept
         : fd(fd),
           filename(std::move(filename)),
-          file_size(file_size) {}
+          file_size(file_size),
+          offset(offset) {}
 
     ~xferFileState() {
         closeFd();
