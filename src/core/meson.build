@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -121,6 +121,13 @@ else
     nixl_lib_sources += ['tracing/core/compiled_out.cpp']
 endif
 
+nixl_install_rpath = join_paths(get_option('prefix'), get_option('libdir'))
+if get_option('build_python_wheel')
+    # Wheel support libraries sit beside libnixl. An absolute prefix can make
+    # auditwheel pick up libraries from an older NIXL install on the build host.
+    nixl_install_rpath = '$ORIGIN'
+endif
+
 nixl_lib = library('nixl',
                    nixl_lib_sources,
                    include_directories: [ nixl_inc_dirs, utils_inc_dirs, include_directories('tracing') ],
@@ -129,6 +136,6 @@ nixl_lib = library('nixl',
                    link_depends: 'libnixl.map',
                    dependencies: nixl_lib_deps,
                    install: true,
-                   install_rpath: join_paths(get_option('prefix'), get_option('libdir')))
+                   install_rpath: nixl_install_rpath)
 
 nixl_dep = declare_dependency(link_with: nixl_lib, include_directories: nixl_inc_dirs)

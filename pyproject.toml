@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -49,7 +49,7 @@ profile = "black"
 known_first_party = ["nixl"]
 
 [tool.meson-python.args]
-setup = ["-Dinstall_headers=false"]
+setup = ["-Dinstall_headers=false", "-Dbuild_python_wheel=true"]
 
 [tool.meson-python.wheel]
 # The wheel already carries these files in its CUDA backend package.

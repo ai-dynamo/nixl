@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -40,6 +40,7 @@ option('enable_gpudirect_tcpxo_hw', type: 'boolean', value : false, description 
 option('rxdm_dxs_path', type: 'string', value: '/workspace/gcp-rxdm-dxs', description: 'Path to the gcp-rxdm-dxs source and build directory used by the TCPXO plugin')
 option('webrtc_path', type: 'string', value: '', description: 'Path to the WebRTC install used by the TCPXO plugin')
 option('build_docs', type: 'boolean', value: false, description: 'Build Doxygen documentation')
+option('build_python_wheel', type: 'boolean', value: false, description: 'Use a relative RPATH for libnixl in Python wheels')
 option('release_wheel', type: 'boolean', value: false, description: 'Pin the CUDA backend dependency in the meta wheel')
 option('log_level', type: 'combo', choices: ['trace', 'debug', 'info', 'warning', 'error', 'fatal', 'auto'], value: 'auto', description: 'Log Level (auto: auto-detect based on build type: trace for debug builds, info for release builds)')
 option('rust', type: 'boolean', value: false, description: 'Build Rust bindings')
