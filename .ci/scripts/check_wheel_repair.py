@@ -55,7 +55,7 @@ def check_wheel(wheel: Path, package: str, site: Path) -> None:
             "sys.path.insert(0, sys.argv[1])\n"
             "module = importlib.import_module(sys.argv[2])\n"
             "pathlib.Path(module.__file__).resolve().relative_to(sys.argv[1])",
-            site,
+            site.resolve(),
             package,
         ],
         env=env,
